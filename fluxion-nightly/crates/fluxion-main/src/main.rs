@@ -481,10 +481,24 @@ fn initialize_and_run() -> Result<()> {
             id, weights.own_kwh, weights.extras
         );
     }
+    // Parallel units dropped as invalid: the own SOC is an estimate (no forced charge/discharge)
+    let soc_always_uncertain: std::collections::HashSet<String> = config
+        .inverters
+        .iter()
+        .filter(|inv| inv.battery_extras_dropped)
+        .map(|inv| inv.id.clone())
+        .collect();
+    for id in &soc_always_uncertain {
+        warn!(
+            "🔋 Inverter {} parallel-unit settings are invalid and ignored: its SOC is treated as an estimate, no forced charge or discharge until they are fixed",
+            id
+        );
+    }
     let inverter_adapter = HomeAssistantInverterAdapter::new(ha_client.clone(), mapper)
         .with_guard(actuation_guard)
         .with_pv_extra_prefixes(pv_extra_prefixes)
         .with_battery_soc_weights(battery_soc_weights)
+        .with_soc_always_uncertain(soc_always_uncertain)
         // The VPP read-back is read whenever direct VPP may run (the path can switch to it)
         .with_vpp_direct(config.control.vpp_direct_enabled && config.control.mode_control_enabled);
     // Shared with the pre-wake system, so both use one awaken rate limit

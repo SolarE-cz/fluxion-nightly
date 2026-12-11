@@ -181,15 +181,33 @@ live. A unit in standby is the exception: with its battery and PV power both wit
 SOC cannot move, so it is used even with every heartbeat flat (a slave at its SOC floor at night).
 Standby is believed only while the master shows at most 200 W of PV and is not charging (battery at
 most +50 W); otherwise the unit would be moving too, so it counts as not live. FluxION holds the
-last combined SOC for up to 10 minutes while a unit is unreadable. After that it uses the master's
-own SOC and keeps commanding the master (one WARN), until the unit is readable again (one INFO). The
-unit's own BMS still protects its battery. A master that is not live fails the state read.
+last combined SOC for up to 10 minutes while a unit is unreadable. After that, or at once when
+there is no combined SOC yet, it counts the unreadable units as empty: the SOC is the master's own
+energy over the pair's capacity (Jakub: 30 % of 50 kWh over 80 kWh = 18.75 %), so the planner never
+sees more energy than the master really has. One WARN when this starts, one INFO when the units
+read again. The master keeps getting every planned mode; the units' own BMS still protects their
+batteries. A master that is not live fails the state read.
 
 On a SolaX Ultra, when `battery_total_capacity_charge` of the master or a unit is unreadable,
-FluxION uses the mean of that inverter's battery module sensors (`battery_1_capacity_charge` to
-`battery_4_capacity_charge`, whichever read 0–100 %), with one WARN. The integration can lose the
-total after a Home Assistant restart while the modules still read. With no module readable either,
-that SOC is unreadable. The state's age counts from the
+FluxION uses the lowest of that inverter's battery module sensors (`battery_1_capacity_charge` to
+`battery_4_capacity_charge`, whichever read 0–100 %), with one WARN. The lowest, not the mean: the
+module sensors are not age-checked, and the lowest never overstates the energy. A module that
+exists but does not read (an error, a bad value, or no answer within 10 s; the modules are read
+together) counts as empty, so the SOC is then 0 %. Modules Home Assistant does not have are asked once. The integration can lose the total after a Home Assistant
+restart while the modules still read. With no module readable either, that SOC is unreadable.
+
+While the SOC is such an estimate (module fallback, the 10-minute hold, units counted empty, or
+parallel-unit settings that were invalid and dropped at start), FluxION sends no force charge or
+force discharge on that inverter: a planned, fixed-slot or VPR one runs as Self-Use (also with
+FluxION disabled), and one that is already running ends at once with the default mode (Self-Use,
+or Back Up in the Back Up default), also inside a locked block, with no plan, and before the first
+schedule. If the inverter still reads a forced mode a minute after that stop, FluxION writes
+Self-Use again (also with direct VPP control), whatever was set since. With direct VPP control no
+forced command is renewed then, no command pushes a charge at an exact power (curtailment limits
+PV to the house load instead), the end of a forced charge or discharge is not held by the 20 s
+write gap, and a mode 0 drops any push still queued. Parallel-unit settings dropped as invalid stay recorded in the web UI config, so
+the SOC stays an estimate after a restart until valid settings load. Every other mode is sent as planned. Only a combined SOC from the units' own SOC sensors refreshes the 10-minute hold, and the
+battery cost of charge skips such estimates as an observation gap. The state's age counts from the
 master's newest heartbeat. With no new data for over 120 s FluxION writes no planned mode, and ends
 a running force charge, force discharge or HOLD once with the default mode (Self-Use, or Back Up in
 the Back Up default). With direct VPP control that end is VPP mode 0, followed by the default work

@@ -10,6 +10,51 @@ track what changes have been documented. Last edit: commit `1f2c17e` (2026-02-22
 
 ## [Unreleased]
 
+## [0.2.81] - 2026-12-11
+
+### Fixed
+
+- Review of 0.2.80 (PR #720): the SOC fallbacks never overstate the battery and never drive forced
+  discharge. A SolaX Ultra without its total SOC uses the lowest battery module (was the mean). A
+  pair with an unreadable unit counts that unit as empty (was the master's own SOC as the pair's).
+  While the SOC is such an estimate, or held, forced discharge runs as Self-Use; every other mode
+  is still sent. Battery modules that Home Assistant does not have are asked once, with no ERROR
+  (0.2.80 logged four ERRORs every 5 s on a two-module Ultra).
+- Second review of PR #720: a force discharge already running when the SOC becomes an estimate
+  ends at once with the default mode, also inside a locked block, within the mode-change debounce
+  and with no plan; direct VPP never renews it then. A planned force discharge that is not
+  permitted is compared as Self-Use, so it is no longer rewritten after each debounce. A battery
+  module that exists but does not read counts as empty; module reads that answered before the 10 s
+  deadline are kept. Only a SOC from the units' own SOC sensors refreshes the 10-minute hold. The
+  battery cost of charge skips estimated SOC samples. A parallel unit listed twice in
+  `battery_extra_prefixes` is rejected.
+- Third review of PR #720: no force charge either while the SOC is an estimate (it could pass
+  `max_battery_soc`). The stop also runs before the first schedule, and is sent again as Self-Use
+  when the inverter still reads the forced mode a minute later. Direct VPP: the end of a discharge
+  is not held by the write gap, and a mode 0 drops queued pushes. Battery modules are read
+  concurrently, so a stalled one never hides the others. Across an estimate the battery cost of
+  charge resumes from the measured SOC instead of integrating. Parallel-unit settings dropped as
+  invalid at start make that inverter's SOC an estimate.
+- Fourth review of PR #720: a charge VPR with FluxION disabled runs as Self-Use on an estimated
+  SOC. The minute-later retry writes the EEPROM Self-Use also on direct VPP, runs only while no
+  other mode was set since the stop, and never takes an ambiguous Hold read-back for a force
+  charge. Direct VPP no longer carries a forced charge's curtailment into the next mode, and ends
+  a forced charge or discharge on an estimate without waiting for the write gap. A debug run no
+  longer uses up the stale-state stop. An estimated poll is a cost-of-charge gap even with an
+  unchanged read time. The dropped-settings flag is kept in the web UI config.
+- Fifth review of PR #720: direct VPP sends no exact charge push at all on an estimated SOC
+  (curtailment limits PV to the house load). The retry follows its own record of the stop, so a
+  VPR or VPP target set since does not cancel it. Startup saves the dropped-settings flag to the
+  web UI config.
+- Sixth review of PR #720: an estimated-SOC stop stays pending until a read-back confirms the
+  forced mode ended, also through a certain SOC in between. The saved dropped-settings flag also
+  stays set while the pair's settings exist only in the add-on options. Debug mode logs the VPP
+  command that live mode sends.
+- Seventh review of PR #720: a work mode that does not decode (e.g. `unavailable`) is marked
+  unknown and never confirms a pending stop. Only add-on options for the inverter clear the saved
+  dropped-settings flag, not older valid extras in the web UI config. The fallback warnings name
+  both blocked forced modes.
+
 ## [0.2.80] - 2026-12-11
 
 ### Fixed

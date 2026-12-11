@@ -145,14 +145,9 @@ pub fn load_config_with_fallback() -> Result<AppConfig> {
 
     // Try web UI persistent config first
     if persistence.exists() {
-        match persistence.load() {
-            Ok(persisted) => {
-                info!("✅ Loaded configuration from web UI persistent storage");
-                return with_addon_options(persisted.config, Path::new(HA_OPTIONS_PATH));
-            }
-            Err(e) => {
-                warn!("Failed to load web UI config, trying HA options: {e}");
-            }
+        match load_persisted(&persistence, Path::new(HA_OPTIONS_PATH)) {
+            Some(config) => return config,
+            None => warn!("Failed to load web UI config, trying HA options"),
         }
     }
 
@@ -168,6 +163,52 @@ pub fn load_config_with_fallback() -> Result<AppConfig> {
     }
 
     Ok(config)
+}
+
+/// The web UI config of `persistence` with the add-on options of `options_path` over it (`None`
+/// when it does not load). A changed `battery_extras_dropped` is saved back, alone: a restart
+/// without the add-on options then still treats that inverter's SOC as an estimate.
+fn load_persisted(
+    persistence: &ConfigPersistence,
+    options_path: &Path,
+) -> Option<Result<AppConfig>> {
+    let persisted = match persistence.load() {
+        Ok(persisted) => persisted,
+        Err(e) => {
+            warn!("Web UI config unreadable: {e}");
+            return None;
+        }
+    };
+    info!("✅ Loaded configuration from web UI persistent storage");
+    let mut saved = persisted.config.clone();
+    let config = with_addon_options(persisted.config, options_path);
+    if let Ok(config) = &config {
+        let mut changed = false;
+        for inverter in &mut saved.inverters {
+            // Also while the pair's valid settings exist only in the add-on options: the saved
+            // config alone (a start without them) does not stand for the pair
+            let dropped = config
+                .inverters
+                .iter()
+                .rev()
+                .find(|c| c.id.trim() == inverter.id.trim())
+                .is_some_and(|c| {
+                    c.battery_extras_dropped
+                        || (!c.battery_extra_prefixes.is_empty()
+                            && (c.battery_extra_prefixes != inverter.battery_extra_prefixes
+                                || c.battery_extra_capacities_kwh
+                                    != inverter.battery_extra_capacities_kwh))
+                });
+            if inverter.battery_extras_dropped != dropped {
+                inverter.battery_extras_dropped = dropped;
+                changed = true;
+            }
+        }
+        if changed && let Err(e) = persistence.save(&saved, "battery_extras_dropped") {
+            warn!("Failed to save the dropped parallel-unit settings flag: {e}");
+        }
+    }
+    Some(config)
 }
 
 /// A web-UI-saved configuration with the add-on-only options of `options_path` laid over it.
@@ -373,6 +414,13 @@ fn overlay_inverter_options(
             ));
             continue;
         };
+        // The add-on options set this inverter's extras afresh: validated again after the overlay
+        if inverter
+            .remove("battery_extras_dropped")
+            .is_some_and(|v| v == serde_json::Value::Bool(true))
+        {
+            changed.push(format!("inverters[{id}].battery_extras_dropped"));
+        }
         for (key, empty) in ADDON_ONLY_INVERTER_OPTIONS {
             let value = option_inverter
                 .get(*key)
@@ -748,6 +796,132 @@ mod tests {
             1,
             "{logs}"
         );
+    }
+
+    /// Startup with a saved web UI config and invalid add-on extras: the flag is saved, so a
+    /// second start without the add-on options still treats the SOC as an estimate
+    #[test]
+    fn startup_saves_the_dropped_battery_extras_flag() {
+        let (persistence, dir) = create_test_persistence();
+        let mut saved = AppConfig::default();
+        saved.control.battery_capacity_kwh = 80.0;
+        persistence.save(&saved, "web_ui").unwrap();
+        let id = saved.inverters[0].id.clone();
+        let options = dir.path().join("options.json");
+        fs::write(
+            &options,
+            serde_json::json!({
+                "inverters": [
+                    {"id": id, "battery_extra_prefixes": ["solax_81", "solax_81"],
+                     "battery_extra_capacities_kwh": [10.0, 20.0]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let first = load_persisted(&persistence, &options).unwrap().unwrap();
+        assert!(first.inverters[0].battery_extras_dropped);
+        let missing = dir.path().join("no-options.json");
+        let second = load_persisted(&persistence, &missing).unwrap().unwrap();
+        assert!(second.inverters[0].battery_extras_dropped);
+
+        // Corrected in the add-on options: the pair runs on them, but the saved config alone still
+        // does not stand for the pair, so a start without the options keeps the estimate
+        fs::write(
+            &options,
+            serde_json::json!({
+                "inverters": [
+                    {"id": id, "battery_extra_prefixes": ["solax_81"],
+                     "battery_extra_capacities_kwh": [30.0]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fixed = load_persisted(&persistence, &options).unwrap().unwrap();
+        assert!(!fixed.inverters[0].battery_extras_dropped);
+        let third = load_persisted(&persistence, &missing).unwrap().unwrap();
+        assert!(third.inverters[0].battery_extras_dropped);
+    }
+
+    /// The saved config holds older valid extras, the add-on options corrected ones: a start
+    /// without the add-on options does not trust the older weights
+    #[test]
+    fn older_valid_extras_in_the_saved_config_do_not_clear_the_flag() {
+        let (persistence, dir) = create_test_persistence();
+        let mut saved = AppConfig::default();
+        saved.control.battery_capacity_kwh = 80.0;
+        saved.inverters[0].battery_extra_prefixes = vec!["solax_81".to_owned()];
+        saved.inverters[0].battery_extra_capacities_kwh = vec![20.0];
+        persistence.save(&saved, "web_ui").unwrap();
+        let id = saved.inverters[0].id.clone();
+        let options = dir.path().join("options.json");
+        fs::write(
+            &options,
+            serde_json::json!({
+                "inverters": [
+                    {"id": id, "battery_extra_prefixes": ["solax_81"],
+                     "battery_extra_capacities_kwh": [30.0]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let corrected = load_persisted(&persistence, &options).unwrap().unwrap();
+        assert!(!corrected.inverters[0].battery_extras_dropped);
+        assert_eq!(
+            corrected.inverters[0].battery_extra_capacities_kwh,
+            vec![30.0]
+        );
+
+        let missing = dir.path().join("no-options.json");
+        let without = load_persisted(&persistence, &missing).unwrap().unwrap();
+        assert!(without.inverters[0].battery_extras_dropped);
+    }
+
+    /// Dropped invalid extras survive a restart from the saved web UI config without add-on
+    /// options (the SOC stays an estimate); add-on options that set the inverter's extras again
+    /// decide afresh
+    #[test]
+    fn dropped_battery_extras_flag_survives_a_reload_until_the_extras_are_set_again() {
+        let (persistence, dir) = create_test_persistence();
+        let mut saved = AppConfig::default();
+        saved.control.battery_capacity_kwh = 80.0;
+        saved.inverters[0].battery_extra_prefixes = vec!["solax_81".to_owned()];
+        saved.inverters[0].battery_extra_capacities_kwh = vec![];
+        saved.drop_invalid_battery_extras();
+        assert!(saved.inverters[0].battery_extras_dropped);
+        persistence.save(&saved, "initial").unwrap();
+
+        let missing = dir.path().join("no-options.json");
+        let reloaded = with_addon_options(persistence.load().unwrap().config, &missing).unwrap();
+        assert!(reloaded.inverters[0].battery_extras_dropped);
+
+        let id = reloaded.inverters[0].id.clone();
+        let options = dir.path().join("options.json");
+        fs::write(
+            &options,
+            serde_json::json!({
+                "inverters": [
+                    {"id": id, "battery_extra_prefixes": ["solax_81"],
+                     "battery_extra_capacities_kwh": [30.0]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fixed = with_addon_options(reloaded.clone(), &options).unwrap();
+        assert!(!fixed.inverters[0].battery_extras_dropped);
+        // Removed in the add-on UI (the Supervisor drops the empty lists): no pair, no estimate
+        fs::write(
+            &options,
+            serde_json::json!({"inverters": [{"id": id}]}).to_string(),
+        )
+        .unwrap();
+        let removed = with_addon_options(reloaded, &options).unwrap();
+        assert!(!removed.inverters[0].battery_extras_dropped);
+        assert!(removed.inverters[0].battery_extra_prefixes.is_empty());
     }
 
     /// Scan #15: two inverters with one id (the second written with a space): the add-on overlay

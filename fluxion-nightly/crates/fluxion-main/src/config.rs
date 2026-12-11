@@ -134,6 +134,14 @@ pub struct InverterConfig {
     /// Usable capacity (kWh) of each `battery_extra_prefixes` unit, same order and length
     #[serde(default)]
     pub battery_extra_capacities_kwh: Vec<f32>,
+
+    /// Set when invalid `battery_extra_*` were dropped at load: the inverter's own SOC does not
+    /// stand for the configured capacity, so it is treated as an estimate. Stored with the web UI
+    /// config (the dropped settings are not), so a restart without the add-on options keeps it,
+    /// even when that config holds older valid extras; decided again only when the add-on options
+    /// set (or clear) this inverter's extras.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub battery_extras_dropped: bool,
 }
 
 impl InverterConfig {
@@ -1667,6 +1675,7 @@ impl Default for AppConfig {
                 pv_extra_prefixes: Vec::new(),
                 battery_extra_prefixes: Vec::new(),
                 battery_extra_capacities_kwh: Vec::new(),
+                battery_extras_dropped: false,
             }],
             pricing: PricingConfig {
                 spot_price_entity: "sensor.current_spot_electricity_price_15min".to_string(),
@@ -1914,9 +1923,17 @@ impl AppConfig {
 
         let extras = Self::battery_extra_pairs(inverter);
         let mut capacities_valid = true;
+        let mut seen = std::collections::HashSet::new();
         for (extra, kwh) in &extras {
             if let Some(error) = self.battery_extra_prefix_error(extra) {
                 errors.push(("battery_extra_prefixes", error));
+            }
+            // One unit, one capacity: a second entry would count its battery twice
+            if !seen.insert(extra.as_str()) {
+                errors.push((
+                    "battery_extra_prefixes",
+                    format!("Parallel unit '{extra}' is listed more than once"),
+                ));
             }
             // Same minimum as the add-on schema (`float(0.1,)`)
             if !kwh.is_finite() || *kwh < 0.1 {
@@ -1968,6 +1985,7 @@ impl AppConfig {
             );
             inverter.battery_extra_prefixes.clear();
             inverter.battery_extra_capacities_kwh.clear();
+            inverter.battery_extras_dropped = true;
             dropped.push(inverter.id.clone());
         }
         dropped
@@ -3351,6 +3369,7 @@ mod tests {
                     pv_extra_prefixes: Vec::new(),
                     battery_extra_prefixes: Vec::new(),
                     battery_extra_capacities_kwh: Vec::new(),
+                    battery_extras_dropped: false,
                 },
                 InverterConfig {
                     id: "slave_1".to_string(),
@@ -3363,6 +3382,7 @@ mod tests {
                     pv_extra_prefixes: Vec::new(),
                     battery_extra_prefixes: Vec::new(),
                     battery_extra_capacities_kwh: Vec::new(),
+                    battery_extras_dropped: false,
                 },
             ],
             ..AppConfig::default()
@@ -4251,6 +4271,8 @@ mod tests {
         assert!(config.inverters[0].battery_extra_prefixes.is_empty());
         assert!(config.inverters[0].battery_extra_capacities_kwh.is_empty());
         assert!(config.battery_soc_weights(&config.inverters[0]).is_none());
+        // The own SOC no longer stands for the configured capacity: an estimate from now on
+        assert!(config.inverters[0].battery_extras_dropped);
         assert_eq!(logs.matches(" WARN ").count(), 1, "{logs}");
         assert!(
             logs.contains(
@@ -4348,6 +4370,24 @@ mod tests {
                 .iter()
                 .any(|e| e.field == "inverters[0].battery_extra_prefixes")
         );
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_battery_extra_prefix_may_not_repeat() {
+        // The add-on loader drops a repeated unit's settings and flags the inverter
+        let mut dropped = config_with_battery_extras(&["solax_81", "solax_81"], &[10.0, 20.0]);
+        assert_eq!(
+            dropped.drop_invalid_battery_extras(),
+            vec![dropped.inverters[0].id.clone()]
+        );
+        assert!(dropped.inverters[0].battery_extras_dropped);
+        let config = config_with_battery_extras(&["solax_81", "solax_81"], &[10.0, 20.0]);
+        let result = config.validate_detailed();
+        assert!(!result.valid);
+        assert!(result.errors.iter().any(|e| {
+            e.field == "inverters[0].battery_extra_prefixes" && e.message.contains("more than once")
+        }));
         assert!(config.validate().is_err());
     }
 

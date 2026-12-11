@@ -80,6 +80,15 @@ pub struct GenericInverterState {
     /// so the real mode may be any Manual mode (Force Charge, Force Discharge or Hold)
     pub work_mode_ambiguous: bool,
 
+    /// True when the work mode entity did not decode (e.g. `unavailable`): `work_mode` is then a
+    /// Self-Use default, not a read-back, and confirms nothing
+    pub work_mode_unknown: bool,
+
+    /// True when `battery_soc` is an estimate rather than the vendor's SOC: a battery module
+    /// fallback, a held pair SOC, or a pair SOC with an unreadable unit counted empty. The
+    /// executor keeps commanding the inverter but never sends forced discharge on it.
+    pub battery_soc_uncertain: bool,
+
     /// When the source last had new data (the newest heartbeat `last_updated`), if known. The
     /// state reader takes it as the read time, so a frozen source counts as stale from when it
     /// froze, not from its last successful read (PR #647 R5-2).

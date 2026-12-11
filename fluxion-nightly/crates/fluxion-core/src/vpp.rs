@@ -169,6 +169,14 @@ impl VppCommand {
 
     /// Same mode, and export capped lower than under `prev`: a lower push, or on mode 8 a lower
     /// PV limit + push, also when one of them rises (R5-3, R6-4)
+    /// Discharges the battery (a positive push)
+    fn discharges(&self) -> bool {
+        matches!(
+            *self,
+            Self::Push { push_w } | Self::PvAndBattery { push_w, .. } if push_w > 0
+        )
+    }
+
     fn lowers_export_from(&self, prev: &Self) -> bool {
         match (*self, *prev) {
             (Self::Push { push_w: a }, Self::Push { push_w: b }) => a < b,
@@ -1188,7 +1196,9 @@ impl VppLink {
         }
         // A command that only lowers export (lower PV limit or push, same mode) is not held by
         // the gap: export must not stay above the cap (R5-3)
-        let lowers_export = prev.materially_differs(target) && target.lowers_export_from(&prev);
+        // Nor is one that ends a battery discharge (e.g. curtailment after a forced discharge)
+        let lowers_export = prev.materially_differs(target)
+            && (target.lowers_export_from(&prev) || (prev.discharges() && !target.discharges()));
         if !gap_passed && !lowers_export {
             return false;
         }
@@ -1588,6 +1598,9 @@ pub struct VppState {
     exit_sent_mode_control_off: BTreeSet<String>,
     /// Inverters whose state read is stale (WARN logged on entry)
     stale: BTreeSet<String>,
+    /// Inverters whose forced mode is replaced by the basic mode on an estimated SOC (WARN
+    /// logged on entry)
+    uncertain_stop: BTreeSet<String>,
 }
 
 fn send(
@@ -2146,6 +2159,26 @@ pub fn vpp_direct_system(
             }
             continue;
         };
+        // An estimated SOC (module fallback, held or partial pair SOC) never renews a forced
+        // charge or discharge, whatever CurrentMode still says: the basic mode instead
+        let mode = if matches!(
+            mode,
+            InverterOperationMode::ForceDischarge | InverterOperationMode::ForceCharge
+        ) && raw.is_some_and(|r| r.state.battery_soc_uncertain)
+        {
+            if state.uncertain_stop.insert(id.clone()) {
+                warn!(
+                    "Direct VPP of {}: battery SOC is an estimate - no {:?}, {:?} instead",
+                    id,
+                    mode,
+                    basic.operation_mode()
+                );
+            }
+            basic.operation_mode()
+        } else {
+            state.uncertain_stop.remove(id);
+            mode
+        };
 
         let inputs = inputs_of(battery, raw, now);
         let read_at = raw.map(|r| r.last_updated);
@@ -2159,7 +2192,19 @@ pub fn vpp_direct_system(
             }
             _ if curtail => {
                 link.export = ExportMemory::default();
-                let prev = link.curtail_from.map(|(_, _, c)| c);
+                // A forced charge's curtailment command is never carried into another mode (its
+                // hysteresis would keep the full charge with grid top-up)
+                let from_forced_charge = link.curtail_from.is_some_and(|(_, from_mode, _)| {
+                    from_mode == InverterOperationMode::ForceCharge
+                        && mode != InverterOperationMode::ForceCharge
+                });
+                if from_forced_charge {
+                    link.curtail_memory.sun_limited_reads = 0;
+                }
+                let prev = link
+                    .curtail_from
+                    .filter(|_| !from_forced_charge)
+                    .map(|(_, _, c)| c);
                 link.curtail_memory.sent_limit_w = link.curtail_sent.map(|(limit, _)| limit);
                 link.curtail_memory.settling = match (link.curtail_sent, read_at) {
                     (Some((_, raised_at)), Some(read_at)) => {
@@ -2265,6 +2310,26 @@ pub fn vpp_direct_system(
             }
         }
 
+        // (Before the debug log, so it shows what live mode sends.) An estimated SOC: no exact charge push (it takes the grid when PV falls short, and the
+        // SOC could pass its maximum). A mode 8 charge keeps its PV limit less the charge (the
+        // house load: no export, PV clipped); a mode 4 charge becomes mode 7 (PV surplus only).
+        let command = match command {
+            VppCommand::PvAndBattery { pv_limit_w, push_w }
+                if push_w < 0 && raw.is_some_and(|r| r.state.battery_soc_uncertain) =>
+            {
+                VppCommand::PvAndBattery {
+                    pv_limit_w: (i64::from(pv_limit_w) + i64::from(push_w)).max(0) as u32,
+                    push_w: 0,
+                }
+            }
+            VppCommand::Push { push_w }
+                if push_w < 0 && raw.is_some_and(|r| r.state.battery_soc_uncertain) =>
+            {
+                VppCommand::ChargeOnly
+            }
+            command => command,
+        };
+
         if debug.enabled {
             if state.debug_logged.get(id) != Some(&command) {
                 info!(
@@ -2344,7 +2409,16 @@ pub fn vpp_direct_system(
         } else {
             MIN_WRITE_GAP_SECS
         };
-        if link.write_due(&command, now, gap) {
+        // An estimated SOC: the end of a forced charge or discharge (a command that neither
+        // pushes nor charges after one that did) is written at once, whatever the gap
+        let ends_forced_on_estimate = raw.is_some_and(|r| r.state.battery_soc_uncertain)
+            && !link.failed
+            && link
+                .last_sent
+                .is_some_and(|c| c != command && (c.discharges() || c.charges()))
+            && !command.discharges()
+            && !command.charges();
+        if ends_forced_on_estimate || link.write_due(&command, now, gap) {
             let changed = link
                 .last_sent
                 .is_none_or(|c| c.materially_differs(&command));
@@ -2892,6 +2966,17 @@ mod tests {
         // A small push change waits for the keep-alive, a material one does not
         assert!(!link.due(&VppCommand::Push { push_w: -7900 }, t(30)));
         assert!(link.due(&VppCommand::Push { push_w: -7000 }, t(30)));
+        // The end of a discharge is never held: curtailment after a forced discharge push
+        let mut discharging = VppLink::default();
+        discharging.sent(VppCommand::Push { push_w: 8000 }, t(0));
+        assert!(discharging.due(&VppCommand::ChargeOnly, t(1)));
+        assert!(discharging.due(
+            &VppCommand::PvAndBattery {
+                pv_limit_w: 3000,
+                push_w: 0
+            },
+            t(1)
+        ));
         // A stop is never held, and mode 0 is not kept alive
         assert!(link.due(&VppCommand::Exit, t(1)));
         link.sent(VppCommand::Exit, t(1));
@@ -3787,6 +3872,187 @@ mod ecs_tests {
                 mode != M::SelfUse
             );
         }
+    }
+
+    /// An estimated SOC: direct VPP never renews a forced discharge that CurrentMode still holds,
+    /// whatever the executor did; the basic mode (Self Use, mode 0) instead
+    #[tokio::test]
+    async fn uncertain_soc_never_renews_a_forced_discharge_push() {
+        let mut site = new_site(M::ForceDischarge, true, 2.0);
+        site.schedule = Schedule::default();
+        site.schedule
+            .add_systems((export_curtailment_system, vpp_direct_system).chain());
+        site.world
+            .resource_mut::<InitialModeSyncTracker>()
+            .synced_inverters
+            .insert("solax".to_owned());
+        let mut q = site.world.query::<&mut CurrentMode>();
+        for mut cm in q.iter_mut(&mut site.world) {
+            cm.mode = M::ForceDischarge;
+        }
+        let mut q = site.world.query::<&mut RawInverterState>();
+        for mut raw in q.iter_mut(&mut site.world) {
+            raw.state.battery_soc_uncertain = true;
+        }
+
+        assert_eq!(
+            site.run().await,
+            vec![InverterCommand::SetVpp(VppCommand::Exit)]
+        );
+    }
+
+    /// End to end: a running forced discharge push ends once the SOC becomes an estimate
+    #[tokio::test]
+    async fn forced_discharge_push_ends_when_the_soc_becomes_uncertain() {
+        let mut site = new_site(M::ForceDischarge, true, 2.0);
+        assert_eq!(
+            site.run().await,
+            vec![InverterCommand::SetVpp(VppCommand::PvAndBattery {
+                pv_limit_w: PV_UNCAPPED_W,
+                push_w: 7700,
+            })]
+        );
+        let later = Utc::now() + Duration::seconds(MIN_WRITE_GAP_SECS + 1);
+        site.world.insert_resource(VppClock(later));
+        site.set_plant(10_000.0, 1000.0, 8, later);
+        let mut q = site.world.query::<&mut RawInverterState>();
+        for mut raw in q.iter_mut(&mut site.world) {
+            raw.state.battery_soc_uncertain = true;
+        }
+
+        assert_eq!(
+            site.run().await,
+            vec![InverterCommand::SetVpp(VppCommand::Exit)]
+        );
+        let mut q = site.world.query::<&CurrentMode>();
+        assert_eq!(q.single(&site.world).unwrap().mode, M::SelfUse);
+    }
+
+    fn set_soc_estimate(site: &mut Site) {
+        let mut q = site.world.query::<&mut RawInverterState>();
+        for mut raw in q.iter_mut(&mut site.world) {
+            raw.state.battery_soc_uncertain = true;
+        }
+    }
+
+    fn vpp_sent(commands: &[InverterCommand]) -> Vec<VppCommand> {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                InverterCommand::SetVpp(v) => Some(*v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A curtailed force charge (2 kW PV, 1 kW house) when the SOC becomes an estimate: its
+    /// mode 8 charge is not carried into the basic mode's curtailment (whose hysteresis would leave
+    /// the 8 kW charge standing until the sun-limited reads run out): the next read ends it
+    #[tokio::test]
+    async fn curtailed_force_charge_is_not_kept_on_an_uncertain_soc() {
+        let mut site = new_site(M::ForceCharge, true, -1.0);
+        let t0 = Utc::now();
+        site.world.insert_resource(VppClock(t0));
+        site.set_plant(2000.0, 1000.0, 0, t0);
+        let first = vpp_sent(&site.run().await);
+        assert!(first.iter().any(VppCommand::charges), "{first:?}");
+
+        set_soc_estimate(&mut site);
+        for secs in [30, 100, 200] {
+            let at = t0 + Duration::seconds(secs);
+            site.world.insert_resource(VppClock(at));
+            site.set_plant(2000.0, 1000.0, 8, at);
+            let sent = vpp_sent(&site.run().await);
+            assert!(!sent.iter().any(VppCommand::charges), "{secs} s: {sent:?}");
+            if secs == 30 {
+                assert_eq!(
+                    sent,
+                    vec![VppCommand::ChargeOnly],
+                    "the charge must end at once"
+                );
+            }
+        }
+    }
+
+    /// Curtailment that charges the battery at an exact power (10 kW PV, 1 kW house, mode 8
+    /// push −8 kW): once the SOC is an estimate no negative push is sent, not after PV falls to
+    /// 2 kW either (the grid would make up the charge); PV stays limited to the house load
+    #[tokio::test]
+    async fn curtailment_sends_no_charge_push_on_an_uncertain_soc() {
+        let mut site = new_site(M::SelfUse, true, -1.0);
+        let t0 = Utc::now();
+        site.world.insert_resource(VppClock(t0));
+        site.set_plant(10_000.0, 1000.0, 0, t0);
+        let first = vpp_sent(&site.run().await);
+        assert!(first.iter().any(VppCommand::charges), "{first:?}");
+
+        set_soc_estimate(&mut site);
+        let mut all = Vec::new();
+        for (secs, pv) in [(30, 10_000.0), (100, 2000.0), (200, 2000.0), (300, 2000.0)] {
+            let at = t0 + Duration::seconds(secs);
+            site.world.insert_resource(VppClock(at));
+            site.set_plant(pv, 1000.0, 8, at);
+            let sent = vpp_sent(&site.run().await);
+            assert!(!sent.iter().any(VppCommand::charges), "{secs} s: {sent:?}");
+            all.extend(sent);
+        }
+        assert!(
+            all.contains(&VppCommand::PvAndBattery {
+                pv_limit_w: 1000,
+                push_w: 0
+            }),
+            "{all:?}"
+        );
+    }
+
+    /// No mode 8: a curtailed mode 4 charge ends 5 s after the SOC becomes an estimate, inside
+    /// the write gap
+    #[tokio::test]
+    async fn curtailed_charge_without_mode8_ends_inside_the_gap_on_an_uncertain_soc() {
+        let mut site = new_site(M::ForceCharge, true, -1.0);
+        site.control().vpp_no_mode8 = vec!["solax".to_owned()];
+        let t0 = Utc::now();
+        site.world.insert_resource(VppClock(t0));
+        site.set_plant(2000.0, 1000.0, 0, t0);
+        let first = vpp_sent(&site.run().await);
+        assert!(first.iter().any(VppCommand::charges), "{first:?}");
+
+        set_soc_estimate(&mut site);
+        let at = t0 + Duration::seconds(5);
+        site.world.insert_resource(VppClock(at));
+        site.set_plant(2000.0, 1000.0, 4, at);
+        let sent = vpp_sent(&site.run().await);
+        assert!(!sent.is_empty(), "the stop must not wait for the gap");
+        assert!(
+            !sent.iter().any(|c| c.charges() || c.discharges()),
+            "{sent:?}"
+        );
+    }
+
+    /// Direct VPP with a Back Up default: an EEPROM forced discharge still read back a minute
+    /// after the estimated-SOC stop gets the plain EEPROM Self-Use, not only a volatile command
+    #[tokio::test]
+    async fn uncertain_soc_retry_writes_eeprom_selfuse_on_direct_vpp() {
+        let mut site = new_site(M::SelfUse, true, 2.0);
+        site.user_control().state.default_mode = DefaultMode::Backup;
+        site.user_control().state.backup_min_soc_pct = 30;
+        site.set_hardware(M::ForceDischarge, Some(0), Utc::now());
+        set_soc_estimate(&mut site);
+        let t0 = Utc::now();
+        site.world
+            .insert_resource(crate::resources::ClockResource(Arc::new(move || t0)));
+        site.run().await;
+
+        let later = t0 + Duration::seconds(61);
+        site.world
+            .insert_resource(crate::resources::ClockResource(Arc::new(move || later)));
+        site.world.insert_resource(VppClock(later));
+        site.set_hardware(M::ForceDischarge, Some(0), later);
+        let sent = site.run().await;
+        assert!(
+            sent.contains(&InverterCommand::SetMode(M::SelfUse)),
+            "{sent:?}"
+        );
     }
 
     /// Back Up default: the basic work mode is written once (EEPROM), Self Use blocks are mode

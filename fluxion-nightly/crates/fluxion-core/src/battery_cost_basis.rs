@@ -397,6 +397,12 @@ impl BatteryCostTracker {
         self.basis.cost_czk_per_kwh
     }
 
+    /// A poll without a measured SOC (an estimate): nothing is integrated across it, and the next
+    /// measured sample resumes from its SOC like after a restart.
+    pub fn observation_gap(&mut self) {
+        self.pending_resume = true;
+    }
+
     /// Feed one poll. The first sample (and the first after a long gap) resumes the stored state.
     pub fn observe(
         &mut self,
@@ -505,13 +511,18 @@ pub fn cost_basis_battery(
 /// inverters (as the scheduler uses it). Battery power is summed over every inverter and every
 /// read-only parallel unit (`extra_battery_power_w`). Grid import, export and the live export
 /// limit come from the inverters that are not slaves (the site meter); the export limit is
-/// capped at `max_export_w`.
+/// capped at `max_export_w`. `None` while any unit's SOC is an estimate
+/// (`battery_soc_uncertain`): an observation gap, so a degraded estimate at the floor never resets
+/// the saved cost while a unit that is not read still stores energy.
 #[must_use]
 pub fn site_sample(
     units: &[(bool, &crate::traits::GenericInverterState)],
     at: DateTime<Utc>,
     max_export_w: f32,
-) -> PowerSample {
+) -> Option<PowerSample> {
+    if units.iter().any(|(_, s)| s.battery_soc_uncertain) {
+        return None;
+    }
     let n = units.len().max(1) as f32;
     let soc_pct = units.iter().map(|(_, s)| s.battery_soc).sum::<f32>() / n;
     let battery_w: f32 = units
@@ -535,14 +546,32 @@ pub fn site_sample(
         .iter()
         .map(|s| s.export_limit_w.map(|w| w as f32))
         .sum::<Option<f32>>();
-    PowerSample {
+    Some(PowerSample {
         at,
         soc_pct,
         battery_w,
         import_w,
         export_w,
         export_limit_w: Some(live_limit_w.map_or(max_export_w, |w| w.min(max_export_w))),
+    })
+}
+
+/// The read time of a new poll to sample, from each inverter's (read time, SOC is an estimate).
+/// `None` without a new measured poll. An estimate records an observation gap first, even when its
+/// read time equals the last measured poll's.
+fn poll_time(
+    tracker: &mut BatteryCostTracker,
+    polls: &[(DateTime<Utc>, bool)],
+) -> Option<DateTime<Utc>> {
+    let at = polls.iter().map(|(at, _)| *at).max()?;
+    if polls.iter().any(|(_, uncertain)| *uncertain) {
+        tracker.observation_gap();
+        return None;
     }
+    if tracker.last_sample.is_some_and(|s| s.at >= at) {
+        return None;
+    }
+    Some(at)
 }
 
 /// Feed the polled inverter state into the cost of charge. SOC is the mean over the inverters
@@ -560,12 +589,13 @@ pub fn battery_cost_basis_system(
     user_control: Option<Res<crate::resources::UserControlResource>>,
 ) {
     let states: Vec<_> = inverters.iter().collect();
-    let Some(at) = states.iter().map(|(_, raw)| raw.last_updated).max() else {
+    let polls: Vec<_> = states
+        .iter()
+        .map(|(_, raw)| (raw.last_updated, raw.state.battery_soc_uncertain))
+        .collect();
+    let Some(at) = poll_time(&mut tracker, &polls) else {
         return;
     };
-    if tracker.last_sample.is_some_and(|s| s.at >= at) {
-        return;
-    }
     let control = &system_config.control_config;
     let Some(block) = prices.iter().next().and_then(|p| {
         p.time_block_prices.iter().find(|b| {
@@ -594,7 +624,9 @@ pub fn battery_cost_basis_system(
         .iter()
         .map(|(inv, raw)| (is_slave(&inv.id), &raw.state))
         .collect();
-    let sample = site_sample(&units, at, control.maximum_export_power_w as f32);
+    let Some(sample) = site_sample(&units, at, control.maximum_export_power_w as f32) else {
+        return;
+    };
     let battery = cost_basis_battery(control, user_control.as_deref().map(|u| &u.state));
     tracker.observe(sample, block_prices, &battery);
 }
@@ -1003,7 +1035,7 @@ mod tests {
         // only its own share: master house 447 W, PV 1335 W, battery 839 W; extra house 1207 W,
         // PV 2256 W, battery 703 W. Site meter: no import, no export.
         let master = unit(60.0, 839.0, Some(703.0), 0.0, 447.0);
-        let site = site_sample(&[(false, &master)], t0(), 10_000.0);
+        let site = site_sample(&[(false, &master)], t0(), 10_000.0).unwrap();
         assert!(approx(site.battery_w, 1542.0));
         assert!(approx(site.import_w, 0.0));
         // All of the 1542 W charge is solar: the site imported nothing
@@ -1029,7 +1061,7 @@ mod tests {
         ));
         // A 1000 W site import while charging 1542 W: 1000 W grid, 542 W solar
         let importing = unit(60.0, 839.0, Some(703.0), -1000.0, 447.0);
-        let s = site_sample(&[(false, &importing)], t0(), 10_000.0);
+        let s = site_sample(&[(false, &importing)], t0(), 10_000.0).unwrap();
         assert!(approx(s.import_w, 1000.0));
         let step = integrate(
             &PowerSample { at: t0(), ..s },
@@ -1044,9 +1076,72 @@ mod tests {
         assert!(approx(step.grid_import_kwh, 1.0));
         // A slave inverter's meter is not the site meter, its battery still counts
         let slave = unit(40.0, 500.0, None, -800.0, 300.0);
-        let both = site_sample(&[(false, &master), (true, &slave)], t0(), 10_000.0);
+        let both = site_sample(&[(false, &master), (true, &slave)], t0(), 10_000.0).unwrap();
         assert!(approx(both.battery_w, 2042.0));
         assert!(approx(both.import_w, 0.0));
         assert!(approx(both.soc_pct, 50.0));
+    }
+
+    /// Certain → estimate → certain: nothing is integrated across the estimate. The SOC rise is
+    /// unobserved (here, with no saved cost, unknown until the minimum SOC), not the solar charge
+    /// the two endpoint readings suggest
+    #[test]
+    fn soc_rise_across_an_estimate_is_resumed_not_integrated() {
+        let bat = battery();
+        let run = |gap: bool| {
+            let mut tracker = BatteryCostTracker::in_memory(BatteryCostBasis::default());
+            tracker.observe(sample(t0(), 10.0, 0.0, 0.0), PRICES, &bat);
+            tracker.observe(
+                sample(t0() + Duration::seconds(1), 10.0, 5000.0, 0.0),
+                PRICES,
+                &bat,
+            );
+            if gap {
+                tracker.observation_gap();
+            }
+            tracker.observe(
+                sample(t0() + Duration::minutes(5), 30.0, 5000.0, 0.0),
+                PRICES,
+                &bat,
+            );
+            tracker.basis
+        };
+        let integrated = run(false);
+        assert!(approx(integrated.solar_kwh, 2.0), "{integrated:?}");
+        let resumed = run(true);
+        assert!(approx(resumed.solar_kwh, 0.0), "{resumed:?}");
+        assert!(resumed.unknown_until_reset, "{resumed:?}");
+        assert_eq!(resumed.cost_czk_per_kwh, None);
+    }
+
+    /// An estimated poll with the same read time as the last measured one is still a gap, so
+    /// the SOC rise across it is not integrated as solar charge
+    #[test]
+    fn estimate_with_an_unchanged_read_time_is_still_a_gap() {
+        let bat = battery();
+        let mut tracker = BatteryCostTracker::in_memory(BatteryCostBasis::default());
+        tracker.observe(sample(t0(), 10.0, 0.0, 0.0), PRICES, &bat);
+        tracker.observe(
+            sample(t0() + Duration::seconds(1), 10.0, 5000.0, 0.0),
+            PRICES,
+            &bat,
+        );
+        let at = t0() + Duration::seconds(1);
+        assert_eq!(poll_time(&mut tracker, &[(at, true)]), None);
+        let later = t0() + Duration::minutes(5);
+        assert_eq!(poll_time(&mut tracker, &[(later, false)]), Some(later));
+        tracker.observe(sample(later, 30.0, 5000.0, 0.0), PRICES, &bat);
+        assert!(approx(tracker.basis.solar_kwh, 0.0), "{:?}", tracker.basis);
+    }
+
+    /// An estimated SOC (a unit not read) is an observation gap: no sample, so the saved cost is
+    /// neither updated nor reset at a floor the estimate only seems to reach
+    #[test]
+    fn uncertain_soc_is_an_observation_gap() {
+        let mut master = unit(10.0, -500.0, None, 0.0, 500.0);
+        master.battery_soc_uncertain = true;
+        let slave = unit(40.0, 0.0, None, 0.0, 0.0);
+        assert!(site_sample(&[(false, &master)], t0(), 10_000.0).is_none());
+        assert!(site_sample(&[(false, &slave), (true, &master)], t0(), 10_000.0).is_none());
     }
 }

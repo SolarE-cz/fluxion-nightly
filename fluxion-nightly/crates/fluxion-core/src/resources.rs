@@ -135,6 +135,40 @@ impl I18nResource {
 
 #[cfg(test)]
 mod tests {
+    /// A stop (mode 0) drops the pending pushes: a busy link never applies a discharge after it
+    #[test]
+    fn vpp_stop_drops_pending_pushes() {
+        use crate::components::InverterCommand;
+        use crate::vpp::VppCommand;
+        let mut items = std::collections::VecDeque::new();
+        enqueue_vpp(
+            &mut items,
+            (
+                InverterCommand::SetVpp(VppCommand::Push { push_w: 8000 }),
+                None,
+            ),
+        );
+        enqueue_vpp(
+            &mut items,
+            (
+                InverterCommand::SetMode(crate::components::InverterOperationMode::SelfUse),
+                None,
+            ),
+        );
+        enqueue_vpp(
+            &mut items,
+            (InverterCommand::SetVpp(VppCommand::Exit), None),
+        );
+        let queued: Vec<_> = items.iter().map(|(c, _)| c.clone()).collect();
+        assert_eq!(
+            queued,
+            vec![
+                InverterCommand::SetMode(crate::components::InverterOperationMode::SelfUse),
+                InverterCommand::SetVpp(VppCommand::Exit)
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -333,6 +367,22 @@ fn vpp_replaceable(item: &VppQueued) -> bool {
     )
 }
 
+/// Add `item` to a VPP queue. A newer non-zero VPP command, or a stop (mode 0), supersedes the
+/// pending non-zero VPP commands: a queued push never runs after the stop that ended it.
+fn enqueue_vpp(items: &mut std::collections::VecDeque<VppQueued>, item: VppQueued) {
+    let exit = matches!(
+        item,
+        (
+            crate::components::InverterCommand::SetVpp(crate::vpp::VppCommand::Exit),
+            _
+        )
+    );
+    if exit || vpp_replaceable(&item) {
+        items.retain(|pending| !vpp_replaceable(pending));
+    }
+    items.push_back(item);
+}
+
 impl AsyncInverterWriter {
     /// Create a new async inverter writer
     pub fn new(source: Arc<dyn crate::traits::InverterDataSource>) -> Self {
@@ -433,8 +483,8 @@ impl AsyncInverterWriter {
     }
 
     /// Queue a command in the inverter's ordered queue. Only the latest pending non-zero VPP
-    /// command is kept (a newer one replaces it, so a slow link never builds a backlog); a mode 0,
-    /// the shutdown write and other commands are never dropped.
+    /// command is kept (a newer one or a mode 0 replaces it, so a slow link never builds a
+    /// backlog); a mode 0, the shutdown write and other commands are never dropped.
     fn queue_vpp(
         &self,
         inverter_id: String,
@@ -505,14 +555,7 @@ impl AsyncInverterWriter {
                 queue
             })
             .clone();
-        let item = (command, done);
-        {
-            let mut items = queue.items.lock();
-            if vpp_replaceable(&item) {
-                items.retain(|pending| !vpp_replaceable(pending));
-            }
-            items.push_back(item);
-        }
+        enqueue_vpp(&mut queue.items.lock(), (command, done));
         queue.wake.notify_one();
     }
 }
