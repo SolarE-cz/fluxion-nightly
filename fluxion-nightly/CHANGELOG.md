@@ -6,9 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Note:** When editing this changelog, reference the commit hash at the time of the previous edit to
-track what changes have been documented. Last edit: commit `1f2c17e` (2026-02-22).
+track what changes have been documented. Last edit: commit `fe8f5c1` (2026-12-11).
 
 ## [Unreleased]
+
+## [0.2.82] - 2026-12-11
+
+### Fixed
+
+- While the SOC is an estimate, every forced read-back is ended with Self-Use, at most once a
+  minute, also when an earlier stop seemed to take and when this add-on did not set the forced
+  mode. Before, the one read right after the write ended the retries: Home Assistant shows a
+  written option until its next poll, also when the inverter did not take it, so a rejected stop
+  left the battery force discharging (found in the VM simulator). Such a stop writes the planned
+  mode itself (Feed-in, Back Up with its minimum SOC, Self-Use), so the block keeps it.
+- A ForceDischarge fixed slot blocked by an estimated SOC now logs that cause, not
+  `control.force_discharge_enabled`.
+- A stop on an estimated SOC is confirmed over a minute of read-backs.
+- The VPP fallback runs in basic mode; a repeated stop is plain Self-Use.
+- A stop the inverter actually took no longer escalates the handling of the next stop, and a
+  resolved stop still rate-limits the next one.
+- An unreadable web UI config is logged once, with its cause.
 
 ## [0.2.81] - 2026-12-11
 

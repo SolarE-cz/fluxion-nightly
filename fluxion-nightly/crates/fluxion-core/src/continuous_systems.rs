@@ -165,9 +165,17 @@ pub struct ScheduleWarnings {
     stale_exit_sent: BTreeSet<String>,
     /// Same for debug mode (logged only): a debug run never consumes the real stop
     stale_exit_debug: BTreeSet<String>,
-    /// Last estimated-SOC stop per inverter, until a read-back confirms the forced mode ended: a
-    /// later forced read-back on an estimated SOC is retried from it, whatever was set since
+    /// Last estimated-SOC stop per inverter: a forced read-back on an estimated SOC is ended at
+    /// most once per `UNCERTAIN_STOP_RETRY_SECS` from it
     uncertain_stop_at: BTreeMap<String, DateTime<Utc>>,
+    /// Same for debug mode (logged only): a debug run never delays the real stop
+    uncertain_stop_debug_at: BTreeMap<String, DateTime<Utc>>,
+    /// First non-forced read-back after the last stop, while every read since agreed: after
+    /// `UNCERTAIN_STOP_RESOLVED_SECS` of them that stop is resolved
+    uncertain_stop_ok_since: BTreeMap<String, DateTime<Utc>>,
+    /// Inverters whose last stop is resolved: a later forced episode starts with a first stop
+    /// again, not the escalated Self-Use (the stop time still rate-limits)
+    uncertain_stop_resolved: BTreeSet<String>,
     /// When the forced mode was ended, until the planned mode is written again: the exit broke
     /// the block lock, so the resume is a good reason (PR #647 R4-2)
     stale_exit_at: BTreeMap<String, DateTime<Utc>>,
@@ -246,6 +254,11 @@ fn state_freshness(
 
 /// Seconds after an estimated-SOC stop before a read-back still in the forced mode sends it again
 const UNCERTAIN_STOP_RETRY_SECS: i64 = 60;
+
+/// Non-forced read-backs for this long after a stop resolve it: longer than the one poll in
+/// which HA shows a written option the inverter may not have taken. Only chooses the next stop's
+/// command (first or escalated); stops never wait for it.
+const UNCERTAIN_STOP_RESOLVED_SECS: i64 = 30;
 
 /// A mode that keeps forcing the battery until FluxION ends it: an EEPROM Manual or HOLD mode has
 /// no lapse of its own (PR #647 R3-1)
@@ -1184,11 +1197,13 @@ pub fn schedule_execution_system(
             // An estimated SOC ends a running force charge or discharge at once, with or without a
             // plan for this inverter and inside a locked block: the plan's forced mode is Self-Use
             // below, and nothing else would end it before the next boundary or debounce. No mode
-            // may read forced while the SOC is an estimate, so a fresh, unambiguous read-back in a
-            // forced mode `UNCERTAIN_STOP_RETRY_SECS` after the last stop (a rejected write, a
-            // Back Up minimum that failed) sends it again as the plain EEPROM Self-Use, also on
-            // direct VPP and whatever was set since. An ambiguous Manual read-back (a Hold) never
-            // counts as forced.
+            // may read forced while the SOC is an estimate either: any fresh, unambiguous forced
+            // read-back (a rejected write, a Back Up minimum that failed, a mode set by someone
+            // else) is ended with an EEPROM mode (see below), also on direct VPP, at most once
+            // per `UNCERTAIN_STOP_RETRY_SECS`. No read-back
+            // confirms a stop: HA shows a written option until its next poll and may serve a
+            // cached value. A permitted target set since (Feed-in, Back Up) keeps its block. An
+            // ambiguous Manual read-back (a Hold) never counts as forced.
             let uncertain_forced = |mode| {
                 matches!(
                     mode,
@@ -1199,37 +1214,77 @@ pub fn schedule_execution_system(
             let forced_read_at = raw_state
                 .filter(|r| uncertain_forced(r.state.work_mode) && !r.state.work_mode_ambiguous)
                 .map(|r| r.last_updated);
-            // A stop stays pending (also through a certain SOC in between) until a fresh,
-            // unambiguous read-back after it shows the forced mode ended
-            if let Some(at) = warned.uncertain_stop_at.get(&inverter.id).copied()
-                && raw_state.is_some_and(|r| {
-                    r.last_updated > at
-                        && !r.state.work_mode_ambiguous
-                        && !r.state.work_mode_unknown
-                        && !uncertain_forced(r.state.work_mode)
-                })
+            // A stop is resolved by `UNCERTAIN_STOP_RESOLVED_SECS` of fresh, decoded, non-forced
+            // read-backs after it; any other read-back restarts that time. Resolution only picks
+            // the next stop's command; the stop time keeps rate-limiting (Sol R12-1).
+            if !debug.enabled
+                && let Some(at) = warned.uncertain_stop_at.get(&inverter.id).copied()
+                && let Some(r) = raw_state.filter(|r| r.last_updated > at)
             {
-                warned.uncertain_stop_at.remove(&inverter.id);
+                if !r.state.work_mode_ambiguous
+                    && !r.state.work_mode_unknown
+                    && !uncertain_forced(r.state.work_mode)
+                {
+                    let since = *warned
+                        .uncertain_stop_ok_since
+                        .entry(inverter.id.clone())
+                        .or_insert(r.last_updated);
+                    if r.last_updated - since
+                        >= chrono::Duration::seconds(UNCERTAIN_STOP_RESOLVED_SECS)
+                    {
+                        warned.uncertain_stop_resolved.insert(inverter.id.clone());
+                    }
+                } else {
+                    warned.uncertain_stop_ok_since.remove(&inverter.id);
+                }
             }
-            let synced = sync_tracker.synced_inverters.contains(&inverter.id);
-            let last_stop = warned.uncertain_stop_at.get(&inverter.id).copied();
-            // A retry: a read-back newer than the last stop, once the retry time has passed
-            let retry = last_stop.is_some_and(|at| {
-                forced_read_at.is_some_and(|read_at| read_at > at)
-                    && now - at >= chrono::Duration::seconds(UNCERTAIN_STOP_RETRY_SECS)
+            let last_stop = if debug.enabled {
+                warned.uncertain_stop_debug_at.get(&inverter.id)
+            } else {
+                warned.uncertain_stop_at.get(&inverter.id)
+            }
+            .copied();
+            let tracked_forced = uncertain_forced(current_mode.mode);
+            // A forced read-back newer than the last stop, once the retry time has passed
+            let read_due = forced_read_at.is_some_and(|read_at| {
+                last_stop.is_none_or(|at| {
+                    read_at > at && now - at >= chrono::Duration::seconds(UNCERTAIN_STOP_RETRY_SECS)
+                })
             });
-            // Before the first sync any forced read-back counts
-            let hardware_forced = retry || (!synced && forced_read_at.is_some());
-            if soc_estimate && (uncertain_forced(current_mode.mode) || hardware_forced) {
-                let (command, mode) = if retry {
+            if soc_estimate && (tracked_forced || read_due) {
+                // A forced read-back is ended by writing the tracked (permitted) target itself:
+                // the block lock keeps that target, so nothing else would restore it after a
+                // plain Self-Use (Sol R9-1). On direct VPP the EEPROM mode is the basic mode that
+                // VPP mode 0 falls back to, never a block target (Sol R10-1). A read-back still
+                // forced after an earlier, unresolved stop gets the plain Self-Use: one select write that
+                // needs no Back Up minimum and no Manual sub-mode, so it cannot fail the way the
+                // first one may have (Sol R10-2, R10-3); the planned mode is restored later.
+                let escalate = last_stop.is_some()
+                    && (debug.enabled || !warned.uncertain_stop_resolved.contains(&inverter.id));
+                let (command, mode) = if tracked_forced {
+                    default_basic_mode(backup_default.map(|uc| &uc.state))
+                } else if escalate {
                     (
                         InverterCommand::SetMode(InverterOperationMode::SelfUse),
                         InverterOperationMode::SelfUse,
                     )
-                } else {
+                } else if vpp {
                     default_basic_mode(backup_default.map(|uc| &uc.state))
+                } else {
+                    match backup_default {
+                        Some(uc) if current_mode.mode == InverterOperationMode::BackUpMode => (
+                            InverterCommand::SetBackupMode {
+                                min_soc_pct: uc.state.backup_min_soc_pct,
+                            },
+                            InverterOperationMode::BackUpMode,
+                        ),
+                        _ => (
+                            InverterCommand::SetMode(current_mode.mode),
+                            current_mode.mode,
+                        ),
+                    }
                 };
-                let ending = if uncertain_forced(current_mode.mode) {
+                let ending = if tracked_forced {
                     current_mode.mode
                 } else {
                     raw_state.map_or(current_mode.mode, |r| r.state.work_mode)
@@ -1239,34 +1294,39 @@ pub fn schedule_execution_system(
                         "🔧 [DEBUG] Battery SOC of {} is an estimate - would end {:?} with {:?}",
                         inverter.id, ending, mode
                     );
+                    warned
+                        .uncertain_stop_debug_at
+                        .insert(inverter.id.clone(), now);
                 } else {
                     warn!(
                         "Ending {:?} on {}: battery SOC is an estimate, setting {:?}{}",
                         ending,
                         inverter.id,
                         mode,
-                        if retry {
+                        if !tracked_forced && last_stop.is_some() {
                             " (again: still reads it)"
                         } else {
                             ""
                         }
                     );
-                    // Direct VPP: the VPP system takes the new CurrentMode as its target; a retry
-                    // also writes the EEPROM Self-Use behind its VPP commands
+                    // Direct VPP: the VPP system takes a new CurrentMode as its target; a stop of
+                    // a read-back writes the target's EEPROM mode behind its VPP commands
                     if !vpp {
                         async_writer.write_command_async(inverter.id.clone(), command);
-                    } else if retry {
+                    } else if !tracked_forced {
                         async_writer.write_command_queued(inverter.id.clone(), command);
                     }
                     executor.mode_written(&inverter.id, now);
-                }
-                current_mode.mode = mode;
-                current_mode.set_at = now;
-                current_mode.reason = "battery SOC estimate: forced mode ended".to_string();
-                if !debug.enabled {
                     warned.uncertain_stop_at.insert(inverter.id.clone(), now);
+                    warned.uncertain_stop_ok_since.remove(&inverter.id);
+                    warned.uncertain_stop_resolved.remove(&inverter.id);
                 }
-                sync_tracker.synced_inverters.insert(inverter.id.clone());
+                if tracked_forced {
+                    current_mode.mode = mode;
+                    current_mode.set_at = now;
+                    current_mode.reason = "battery SOC estimate: forced mode ended".to_string();
+                    sync_tracker.synced_inverters.insert(inverter.id.clone());
+                }
                 continue;
             }
 
@@ -1285,9 +1345,18 @@ pub fn schedule_execution_system(
                     let slot_mode = if fixed_slot.mode == InverterOperationMode::ForceDischarge
                         && !force_discharge_enabled
                     {
-                        if warned.fixed_slots.insert(fixed_slot.id.clone()) {
+                        // Logged once per slot and cause
+                        let cause = if system_config.control_config.force_discharge_enabled {
+                            "the battery SOC is an estimate"
+                        } else {
+                            "force discharge disabled (control.force_discharge_enabled)"
+                        };
+                        if warned
+                            .fixed_slots
+                            .insert(format!("{}/{cause}", fixed_slot.id))
+                        {
                             warn!(
-                                "Fixed slot {} ForceDischarge blocked: force discharge disabled (control.force_discharge_enabled), running Self-Use",
+                                "Fixed slot {} ForceDischarge blocked: {cause}, running Self-Use",
                                 fixed_slot.id
                             );
                         }
@@ -4610,6 +4679,29 @@ pub(crate) mod levers_execution_tests {
         assert!(sent_commands(&h).await.is_empty());
     }
 
+    /// A forced read-back on an estimated SOC during the Back Up default is ended with Back Up
+    /// and its minimum SOC, not Self-Use (Sol R9-2)
+    #[tokio::test]
+    async fn backup_default_forced_read_back_on_an_estimate_is_ended_with_backup() {
+        let now = Utc::now();
+        let mut h = backup_harness(vec![block(
+            now - Duration::minutes(1),
+            InverterOperationMode::SelfUse,
+        )]);
+        h.mark_synced();
+        h.set_clock(now);
+        h.set_current(InverterOperationMode::BackUpMode);
+        h.set_hardware(InverterOperationMode::ForceDischarge, now);
+        h.set_soc_uncertain();
+        h.run();
+
+        let commands = sent_commands(&h).await;
+        assert_eq!(
+            commands,
+            vec![InverterCommand::SetBackupMode { min_soc_pct: 25 }]
+        );
+    }
+
     #[tokio::test]
     async fn backup_default_drift_reapply_uses_setbackupmode_not_plain_backup_mode() {
         let now = Utc::now();
@@ -4988,6 +5080,180 @@ pub(crate) mod levers_execution_tests {
                 InverterOperationMode::SelfUse
             ]
         );
+    }
+
+    /// After a stop HA shows the written Self-Use until its next poll, also when the inverter did
+    /// not take it (simulator, 2026-12-11): that one read is no confirmation, and the forced
+    /// discharge read after it is still retried
+    #[tokio::test]
+    async fn written_selfuse_shown_until_the_next_poll_does_not_confirm_the_stop() {
+        let t0 = Utc::now();
+        let mut h = harness(Vec::new(), false);
+        h.set_clock(t0);
+        h.set_hardware(InverterOperationMode::ForceDischarge, t0);
+        h.set_soc_uncertain();
+        h.run();
+        assert_eq!(h.sent_modes().await, vec![InverterOperationMode::SelfUse]);
+
+        // HA's optimistic select state right after the write
+        let shown = t0 + Duration::seconds(1);
+        h.set_clock(shown);
+        h.set_hardware(InverterOperationMode::SelfUse, shown);
+        h.set_soc_uncertain();
+        h.run();
+
+        // The next poll: the inverter still discharges
+        let polled = t0 + Duration::seconds(10);
+        h.set_clock(polled);
+        h.set_hardware(InverterOperationMode::ForceDischarge, polled);
+        h.set_soc_uncertain();
+        h.run();
+        assert_eq!(h.sent_modes().await, vec![InverterOperationMode::SelfUse]);
+
+        let later = t0 + Duration::seconds(UNCERTAIN_STOP_RETRY_SECS + 1);
+        h.set_clock(later);
+        h.set_hardware(InverterOperationMode::ForceDischarge, later);
+        h.set_soc_uncertain();
+        h.run();
+        assert_eq!(
+            h.sent_modes().await,
+            vec![
+                InverterOperationMode::SelfUse,
+                InverterOperationMode::SelfUse
+            ]
+        );
+    }
+
+    /// No read-back confirms a stop: Self-Use read for over a minute (a value HA cached, with a
+    /// heartbeat that moved on) and then forced discharge again, on an estimated SOC, is ended
+    /// again (Sol R8-1, R8-3)
+    #[tokio::test]
+    async fn forced_read_back_after_self_use_reads_is_ended_again() {
+        let t0 = Utc::now();
+        let mut h = harness(Vec::new(), false);
+        h.set_clock(t0);
+        h.set_hardware(InverterOperationMode::ForceDischarge, t0);
+        h.set_soc_uncertain();
+        h.run();
+        for secs in [5, 35, 5 + UNCERTAIN_STOP_RETRY_SECS] {
+            let at = t0 + Duration::seconds(secs);
+            h.set_clock(at);
+            h.set_hardware(InverterOperationMode::SelfUse, at);
+            h.set_soc_uncertain();
+            h.run();
+        }
+        assert_eq!(h.sent_modes().await, vec![InverterOperationMode::SelfUse]);
+
+        let after = t0 + Duration::seconds(10 + UNCERTAIN_STOP_RETRY_SECS);
+        h.set_clock(after);
+        h.set_hardware(InverterOperationMode::ForceDischarge, after);
+        h.set_soc_uncertain();
+        h.run();
+        assert_eq!(
+            h.sent_modes().await,
+            vec![
+                InverterOperationMode::SelfUse,
+                InverterOperationMode::SelfUse
+            ]
+        );
+    }
+
+    /// A stop the inverter took (non-forced read-backs for `UNCERTAIN_STOP_RESOLVED_SECS`) is
+    /// resolved: a later forced episode starts with a first stop (the target), not the
+    /// escalated Self-Use (Sol R11-1)
+    #[tokio::test]
+    async fn resolved_stop_starts_the_next_forced_episode_afresh() {
+        let t0 = Utc::now();
+        let mut h = harness(Vec::new(), false);
+        h.mark_synced();
+        h.set_clock(t0);
+        h.set_current(InverterOperationMode::FeedinPriority);
+        h.set_hardware(InverterOperationMode::ForceDischarge, t0);
+        h.set_soc_uncertain();
+        h.run();
+        for secs in [10, 25, 45] {
+            let at = t0 + Duration::seconds(secs);
+            h.set_clock(at);
+            h.set_hardware(InverterOperationMode::FeedinPriority, at);
+            h.set_soc_uncertain();
+            h.run();
+        }
+        let again = t0 + Duration::seconds(UNCERTAIN_STOP_RETRY_SECS + 1);
+        h.set_clock(again);
+        h.set_hardware(InverterOperationMode::ForceDischarge, again);
+        h.set_soc_uncertain();
+        h.run();
+        assert_eq!(
+            h.sent_modes().await,
+            vec![
+                InverterOperationMode::FeedinPriority,
+                InverterOperationMode::FeedinPriority
+            ]
+        );
+    }
+
+    /// A resolved stop still rate-limits: a forced read-back 40 s after it is not stopped yet
+    /// (Sol R12-1)
+    #[tokio::test]
+    async fn resolved_stop_keeps_the_rate_limit() {
+        let t0 = Utc::now();
+        let mut h = harness(Vec::new(), false);
+        h.mark_synced();
+        h.set_clock(t0);
+        h.set_current(InverterOperationMode::BackUpMode);
+        h.set_hardware(InverterOperationMode::ForceDischarge, t0);
+        h.set_soc_uncertain();
+        h.run();
+        for secs in [5, 35] {
+            let at = t0 + Duration::seconds(secs);
+            h.set_clock(at);
+            h.set_hardware(InverterOperationMode::BackUpMode, at);
+            h.set_soc_uncertain();
+            h.run();
+        }
+        let at = t0 + Duration::seconds(40);
+        h.set_clock(at);
+        h.set_hardware(InverterOperationMode::ForceDischarge, at);
+        h.set_soc_uncertain();
+        h.run();
+        assert_eq!(h.sent_modes().await.len(), 1);
+    }
+
+    /// The first stop of a forced read-back writes the permitted target itself, so the block's
+    /// Feed-in lands on the inverter; a read-back still forced after it gets the plain Self-Use
+    /// (one select write that cannot fail half-way), and the target is kept for the block
+    /// (Sol R8-2, R9-1, R10-2/3)
+    #[tokio::test]
+    async fn stop_of_a_forced_read_back_writes_the_permitted_target_then_self_use() {
+        let t0 = Utc::now();
+        let mut h = harness(Vec::new(), false);
+        h.mark_synced();
+        h.set_clock(t0);
+        h.set_current(InverterOperationMode::FeedinPriority);
+        h.set_hardware(InverterOperationMode::ForceDischarge, t0);
+        h.set_soc_uncertain();
+        h.run();
+        assert_eq!(
+            h.sent_modes().await,
+            vec![InverterOperationMode::FeedinPriority]
+        );
+
+        let later = t0 + Duration::seconds(UNCERTAIN_STOP_RETRY_SECS + 1);
+        h.set_clock(later);
+        h.set_hardware(InverterOperationMode::ForceDischarge, later);
+        h.set_soc_uncertain();
+        h.run();
+        assert_eq!(
+            h.sent_modes().await,
+            vec![
+                InverterOperationMode::FeedinPriority,
+                InverterOperationMode::SelfUse
+            ]
+        );
+        let mut q = h.world.query::<&CurrentMode>();
+        for cm in q.iter(&h.world) {
+            assert_eq!(cm.mode, InverterOperationMode::FeedinPriority);
+        }
     }
 
     /// An undecoded work mode (`unavailable`, defaulted to Self-Use) is no confirmation: the

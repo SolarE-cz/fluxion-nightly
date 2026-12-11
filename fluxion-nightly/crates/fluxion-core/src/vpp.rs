@@ -4041,7 +4041,14 @@ mod ecs_tests {
         let t0 = Utc::now();
         site.world
             .insert_resource(crate::resources::ClockResource(Arc::new(move || t0)));
-        site.run().await;
+        let first = site.run().await;
+        // The first stop writes the basic mode VPP mode 0 falls back to, never Self-Use over a
+        // Back Up default (Sol R10-1)
+        assert!(
+            first.contains(&InverterCommand::SetBackupMode { min_soc_pct: 30 })
+                && !first.contains(&InverterCommand::SetMode(M::SelfUse)),
+            "{first:?}"
+        );
 
         let later = t0 + Duration::seconds(61);
         site.world

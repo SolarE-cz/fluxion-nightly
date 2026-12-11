@@ -144,11 +144,10 @@ pub fn load_config_with_fallback() -> Result<AppConfig> {
     let persistence = ConfigPersistence::default_production();
 
     // Try web UI persistent config first
-    if persistence.exists() {
-        match load_persisted(&persistence, Path::new(HA_OPTIONS_PATH)) {
-            Some(config) => return config,
-            None => warn!("Failed to load web UI config, trying HA options"),
-        }
+    if persistence.exists()
+        && let Some(config) = load_persisted(&persistence, Path::new(HA_OPTIONS_PATH))
+    {
+        return config;
     }
 
     // Fall back to original loading logic
@@ -175,7 +174,7 @@ fn load_persisted(
     let persisted = match persistence.load() {
         Ok(persisted) => persisted,
         Err(e) => {
-            warn!("Web UI config unreadable: {e}");
+            warn!("Failed to load web UI config, trying HA options: {e:#}");
             return None;
         }
     };
