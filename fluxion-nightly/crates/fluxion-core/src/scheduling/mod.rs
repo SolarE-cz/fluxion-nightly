@@ -86,6 +86,40 @@ fn calculate_initial_battery_price(time_block_prices: &[TimeBlockPrice]) -> f32 
     3.0 // Reasonable default ~3 CZK/kWh
 }
 
+/// When the missing-HDO WARN was last logged; it is logged at most once per `HDO_WARN_EVERY`.
+static HDO_MISSING_WARNED_AT: parking_lot::Mutex<Option<std::time::Instant>> =
+    parking_lot::Mutex::new(None);
+
+/// The missing-HDO WARN is a summary, at most once per 15 minutes (it was one line per block,
+/// thousands a second on a site without HDO data, which buried every other log line).
+const HDO_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// One WARN for the blocks without HDO data, rate-limited by `HDO_WARN_EVERY`
+fn warn_hdo_missing(missing: &[DateTime<Utc>]) {
+    let (Some(first), Some(last)) = (missing.iter().min(), missing.iter().max()) else {
+        return;
+    };
+    if !hdo_warn_due(&mut HDO_MISSING_WARNED_AT.lock(), std::time::Instant::now()) {
+        return;
+    }
+    warn!(
+        "HDO tariff data not available for {} blocks ({} to {}), defaulting to high tariff; next summary in {} min at the earliest",
+        missing.len(),
+        first,
+        last,
+        HDO_WARN_EVERY.as_secs() / 60
+    );
+}
+
+/// Whether the summary is due at `now`; marks it logged when it is
+fn hdo_warn_due(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    if last.is_some_and(|at| now.duration_since(at) < HDO_WARN_EVERY) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 /// Calculate effective prices (spot price + grid fees) for all time blocks
 ///
 /// Uses the GlobalHdoCache to determine whether each block is in low or high tariff period,
@@ -104,6 +138,7 @@ pub fn calculate_effective_prices(
     hdo_cache: Option<&crate::resources::GlobalHdoCache>,
     pricing_config: &PricingConfig,
 ) {
+    let mut hdo_missing: Vec<DateTime<Utc>> = Vec::new();
     for block in time_block_prices.iter_mut() {
         block.hdo_low_tariff = hdo_cache.and_then(|cache| cache.is_low_tariff(block.block_start));
         let grid_fee = if let Some(cache) = hdo_cache {
@@ -120,10 +155,7 @@ pub fn calculate_effective_prices(
                 None => {
                     // HDO data not available for this time — default to high tariff
                     // (conservative: avoids charging during unknown periods that may be expensive)
-                    warn!(
-                        "HDO tariff data not available for {}, defaulting to high tariff",
-                        block.block_start
-                    );
+                    hdo_missing.push(block.block_start);
                     pricing_config.hdo_high_tariff_czk
                 }
             }
@@ -152,6 +184,7 @@ pub fn calculate_effective_prices(
         };
         block.effective_price_czk_per_kwh = energy_price + grid_fee + buy_fee;
     }
+    warn_hdo_missing(&hdo_missing);
 
     debug!(
         "Calculated effective prices for {} blocks using HDO tariff data",
@@ -1269,6 +1302,22 @@ mod tests {
     use fluxion_plugins::Plugin;
     use fluxion_types::config::PricingConfig;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn missing_hdo_summary_is_logged_at_most_once_per_window() {
+        let start = std::time::Instant::now();
+        let mut last = None;
+        assert!(hdo_warn_due(&mut last, start));
+        assert!(!hdo_warn_due(
+            &mut last,
+            start + std::time::Duration::from_secs(60)
+        ));
+        assert!(!hdo_warn_due(
+            &mut last,
+            start + HDO_WARN_EVERY - std::time::Duration::from_secs(1)
+        ));
+        assert!(hdo_warn_due(&mut last, start + HDO_WARN_EVERY));
+    }
 
     /// Strategy plugin that records every request it receives
     struct RecordingPlugin {

@@ -10,6 +10,19 @@ track what changes have been documented. Last edit: commit `1f2c17e` (2026-02-22
 
 ## [Unreleased]
 
+## [0.2.80] - 2026-12-11
+
+### Fixed
+
+- A parallel pair keeps running when a unit's SOC stays unreadable for over 10 minutes: FluxION
+  uses the master's own SOC and keeps commanding the master (one WARN, one INFO when the unit reads
+  again). Before, it took no new state, so a pair with an out-of-step slave got no commands.
+- SolaX Ultra: when `battery_total_capacity_charge` is unavailable (seen after an HA restart), the
+  SOC is the mean of the inverter's `battery_N_capacity_charge` module sensors. Before, every state
+  read failed.
+- The "HDO tariff data not available" WARN is one summary line at most every 15 minutes. Before, it
+  was one line per block, thousands a second on a site without HDO data.
+
 ## [0.2.79] - 2026-11-17
 
 ### Added

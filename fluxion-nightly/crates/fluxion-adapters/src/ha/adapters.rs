@@ -58,6 +58,11 @@ pub struct HomeAssistantInverterAdapter {
     heartbeat_discovery_warned: Mutex<std::collections::HashSet<String>>,
     /// Parallel units whose SOC is taken in standby (INFO once per standby period)
     standby_units: Mutex<std::collections::HashSet<String>>,
+    /// Prefixes whose SOC entity is unreadable and whose module SOC mean is used (WARN once each)
+    soc_fallback_warned: Mutex<std::collections::HashSet<String>>,
+    /// Inverters running on their own SOC because a parallel unit's SOC is unknown past
+    /// `PAIR_SOC_HOLD_SECS` (WARN once each, INFO when the combined SOC is back)
+    pair_soc_degraded: Mutex<std::collections::HashSet<String>>,
     /// `control.vpp_direct_enabled` with its preconditions met: read the VPP mode back
     vpp_direct: bool,
     /// Last direct VPP block written per control prefix (dropped on any write error)
@@ -263,6 +268,8 @@ impl HomeAssistantInverterAdapter {
             battery_soc_weights: HashMap::new(),
             battery_soc_warned: Mutex::new(std::collections::HashSet::new()),
             battery_soc_last_good: Mutex::new(HashMap::new()),
+            soc_fallback_warned: Mutex::new(std::collections::HashSet::new()),
+            pair_soc_degraded: Mutex::new(std::collections::HashSet::new()),
             heartbeats: Mutex::new(HashMap::new()),
             heartbeat_discovery_warned: Mutex::new(std::collections::HashSet::new()),
             standby_units: Mutex::new(std::collections::HashSet::new()),
@@ -424,8 +431,9 @@ impl HomeAssistantInverterAdapter {
     /// capacity-weighted mean with each parallel unit's SOC. A unit's SOC is unreadable when the
     /// read fails, is not a finite number, or the unit is not live (no heartbeat entity updated
     /// within `STATE_STALE_SECS`; WARN once per entity). Then the last combined SOC is held for up to `PAIR_SOC_HOLD_SECS`;
-    /// after that this fails, so `read_state` fails and no new state is taken: the master's own
-    /// SOC alone is several kWh off the pair's. Returns the SOC and the (prefix, SOC) of each unit.
+    /// after that the master's own SOC is used (WARN once), so the master keeps getting commands
+    /// while a parallel unit is out: its own BMS still guards its battery. Returns the SOC and the
+    /// (prefix, SOC) of each unit.
     async fn read_battery_soc(
         &self,
         inverter_id: &str,
@@ -472,6 +480,11 @@ impl HomeAssistantInverterAdapter {
             self.battery_soc_last_good
                 .lock()
                 .insert(inverter_id.to_owned(), (combined, now));
+            if self.pair_soc_degraded.lock().remove(inverter_id) {
+                info!(
+                    "[ADAPTER] Combined battery SOC of {inverter_id} readable again: {combined:.1} %"
+                );
+            }
             return Ok((combined, readings));
         }
         let held = self.battery_soc_last_good.lock().get(inverter_id).copied();
@@ -479,13 +492,62 @@ impl HomeAssistantInverterAdapter {
             Some((soc, at)) if (now - at).num_seconds() <= PAIR_SOC_HOLD_SECS => {
                 Ok((soc, Vec::new()))
             }
-            _ => anyhow::bail!(
-                "combined battery SOC of {} unknown: {} unreadable and no combined SOC in the last {} min",
-                inverter_id,
-                unreadable.join(", "),
-                PAIR_SOC_HOLD_SECS / 60
-            ),
+            _ => {
+                if self.pair_soc_degraded.lock().insert(inverter_id.to_owned()) {
+                    warn!(
+                        "⚠️ [ADAPTER] Combined battery SOC of {} unknown ({} unreadable for over {} min): using its own SOC {:.1} % and commanding it alone until the parallel units read again",
+                        inverter_id,
+                        unreadable.join(", "),
+                        PAIR_SOC_HOLD_SECS / 60,
+                        own_soc
+                    );
+                }
+                Ok((own_soc, Vec::new()))
+            }
         }
+    }
+
+    /// The SOC of `prefix`: its SOC entity, or while that is unreadable the mean of its battery
+    /// modules' SOC (`get_battery_soc_fallback_entities`; WARN once, INFO when it is back). Fails
+    /// when neither gives a finite SOC in 0..=100.
+    async fn read_soc(&self, prefix: &str) -> Result<f32> {
+        let entity_id = self.mapper.get_battery_soc_entity(prefix);
+        let primary = self.read_sensor_float(&entity_id).await.and_then(|soc| {
+            anyhow::ensure!(
+                soc.is_finite() && (0.0..=100.0).contains(&soc),
+                "SOC {soc} of {entity_id} out of range"
+            );
+            Ok(soc)
+        });
+        let error = match primary {
+            Ok(soc) => {
+                if self.soc_fallback_warned.lock().remove(prefix) {
+                    info!("[ADAPTER] {entity_id} readable again: {soc} %");
+                }
+                return Ok(soc);
+            }
+            Err(e) => e,
+        };
+        let mut modules = Vec::new();
+        for entity in self.mapper.get_battery_soc_fallback_entities(prefix) {
+            if let Ok(soc) = self.read_sensor_float(&entity).await
+                && soc.is_finite()
+                && (0.0..=100.0).contains(&soc)
+            {
+                modules.push(soc);
+            }
+        }
+        if modules.is_empty() {
+            return Err(error);
+        }
+        let mean = modules.iter().sum::<f32>() / modules.len() as f32;
+        if self.soc_fallback_warned.lock().insert(prefix.to_owned()) {
+            warn!(
+                "⚠️ [ADAPTER] {entity_id} unreadable ({error:#}); using the mean of {} battery module SOC sensors: {mean:.1} %",
+                modules.len()
+            );
+        }
+        Ok(mean)
     }
 
     /// A parallel unit's SOC (`prefix`): a finite number while the unit is live (see
@@ -501,17 +563,7 @@ impl HomeAssistantInverterAdapter {
         now: DateTime<Utc>,
         master_quiet: bool,
     ) -> Result<f32> {
-        let entity_id = self.mapper.get_battery_soc_entity(prefix);
-        let state = self
-            .client
-            .get_state(&entity_id)
-            .await
-            .with_context(|| format!("Failed to read entity: {entity_id}"))?;
-        let soc = state
-            .state
-            .parse::<f32>()
-            .with_context(|| format!("Failed to parse '{}' as float", state.state))?;
-        anyhow::ensure!(soc.is_finite(), "SOC {soc} is not finite");
+        let soc = self.read_soc(prefix).await?;
         let liveness = self.liveness(prefix, now).await?;
         if let Liveness::Stale(_) = liveness
             && master_quiet
@@ -852,9 +904,7 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
         // within STATE_STALE_SECS), or HA may be serving the values of a stalled integration.
         let now = Utc::now();
         let data_at = self.ensure_live(inverter_id, now).await?;
-        let own_soc = self
-            .read_sensor_float(&self.mapper.get_battery_soc_entity(inverter_id))
-            .await?;
+        let own_soc = self.read_soc(inverter_id).await?;
         let grid_power = self
             .read_sensor_float(&self.mapper.get_grid_power_entity(inverter_id))
             .await?;
@@ -2559,13 +2609,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_parallel_battery_holds_the_last_combined_soc_then_fails() {
+    async fn unreadable_parallel_battery_holds_the_last_combined_soc_then_uses_the_masters() {
         let mut server = Server::new_async().await;
         battery_states(&mut server, "40", "unavailable", 0, 5).await;
         let adapter = battery_weights_adapter(server.url());
 
-        // No combined SOC yet: the read fails rather than report the master's own 40 %
-        assert!(adapter.read_state("solax_80").await.is_err());
+        // No combined SOC yet: the master's own 40 %, so it keeps getting commands
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert!((state.battery_soc - 40.0).abs() < 0.01);
+        assert!(adapter.pair_soc_degraded.lock().contains("solax_80"));
+        adapter.battery_soc_last_good.lock().clear();
 
         // A combined SOC 5 min ago is held
         adapter.battery_soc_last_good.lock().insert(
@@ -2578,16 +2631,13 @@ mod tests {
         adapter.read_state("solax_80").await.unwrap();
         assert_eq!(adapter.battery_soc_warned.lock().len(), 1);
 
-        // Over 10 min old: the read fails again
+        // Over 10 min old: the master's own SOC again
         adapter.battery_soc_last_good.lock().insert(
             "solax_80".to_owned(),
             (55.0, Utc::now() - chrono::Duration::minutes(11)),
         );
-        let error = adapter.read_state("solax_80").await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("combined battery SOC"),
-            "{error:#}"
-        );
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert!((state.battery_soc - 40.0).abs() < 0.01);
     }
 
     /// PR #647 R4-1: a slave SOC flat for 30 min with a fresh slave heartbeat is used; with every
@@ -2608,12 +2658,104 @@ mod tests {
         let mut server = Server::new_async().await;
         battery_states(&mut server, "40", "80", 30 * 60, 125).await;
         let adapter = battery_weights_adapter(server.url());
-        let error = adapter.read_state("solax_80").await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("combined battery SOC"),
-            "{error:#}"
-        );
+        let state = adapter.read_state("solax_80").await.unwrap();
+        // Not live: its SOC is not used, the master runs on its own 40 %
+        assert!((state.battery_soc - 40.0).abs() < 0.01);
         assert_eq!(adapter.battery_soc_warned.lock().len(), 1);
+    }
+
+    /// Jakub 2026-12-10: after an HA restart both Ultras lost `battery_total_capacity_charge`
+    /// while their battery modules still read. The module means stand in for the totals, and the
+    /// combined SOC is weighted as before.
+    #[tokio::test]
+    async fn ultra_soc_falls_back_to_the_mean_of_its_battery_modules() {
+        let mut server = Server::new_async().await;
+        for (entity, state) in [
+            (
+                "sensor.solax_80_battery_total_capacity_charge",
+                "unavailable",
+            ),
+            ("sensor.solax_80_battery_1_capacity_charge", "30"),
+            ("sensor.solax_80_battery_2_capacity_charge", "32"),
+            (
+                "sensor.solax_81_battery_total_capacity_charge",
+                "unavailable",
+            ),
+            ("sensor.solax_81_battery_1_capacity_charge", "8"),
+            ("sensor.solax_81_battery_2_capacity_charge", "unavailable"),
+        ] {
+            mock_entity(&mut server, entity, state, 0).await;
+        }
+        for (entity, state) in [
+            ("sensor.solax_80_grid_import", "-300"),
+            ("sensor.solax_80_battery_power_charge", "1200"),
+            ("sensor.solax_80_pv_power_total", "2000"),
+            ("select.solax_80_charger_use_mode", "Self Use Mode"),
+        ] {
+            mock_state(&mut server, entity, state).await;
+        }
+        heartbeats(
+            &mut server,
+            &[
+                ("sensor.solax_80_grid_voltage_l1", 5),
+                ("sensor.solax_81_grid_voltage_l1", 5),
+            ],
+        )
+        .await;
+        let client = Arc::new(HomeAssistantClient::new(server.url(), "test_token").unwrap());
+        let adapter = HomeAssistantInverterAdapter::new(
+            client,
+            Arc::new(crate::solax::SolaxUltraEntityMapper::new()),
+        )
+        .with_guard(guard(true))
+        .with_battery_soc_weights(HashMap::from([(
+            "solax_80".to_owned(),
+            BatterySocWeights {
+                own_kwh: 50.0,
+                extras: vec![("solax_81".to_owned(), 30.0)],
+            },
+        )]));
+
+        let state = adapter.read_state("solax_80").await.unwrap();
+
+        // Master modules (30 + 32) / 2 = 31; slave module 8: (31 * 50 + 8 * 30) / 80
+        assert!(
+            (state.battery_soc - 22.375).abs() < 0.01,
+            "{}",
+            state.battery_soc
+        );
+        assert_eq!(adapter.soc_fallback_warned.lock().len(), 2);
+        assert!(adapter.pair_soc_degraded.lock().is_empty());
+    }
+
+    /// A SOC entity and every module unreadable: no SOC is invented, the read fails
+    #[tokio::test]
+    async fn ultra_soc_without_any_module_fails() {
+        let mut server = Server::new_async().await;
+        mock_entity(
+            &mut server,
+            "sensor.solax_80_battery_total_capacity_charge",
+            "unavailable",
+            0,
+        )
+        .await;
+        for (entity, state) in [
+            ("sensor.solax_80_grid_import", "-300"),
+            ("sensor.solax_80_battery_power_charge", "1200"),
+            ("sensor.solax_80_pv_power_total", "2000"),
+            ("select.solax_80_charger_use_mode", "Self Use Mode"),
+        ] {
+            mock_state(&mut server, entity, state).await;
+        }
+        heartbeats(&mut server, &[("sensor.solax_80_grid_voltage_l1", 5)]).await;
+        let client = Arc::new(HomeAssistantClient::new(server.url(), "test_token").unwrap());
+        let adapter = HomeAssistantInverterAdapter::new(
+            client,
+            Arc::new(crate::solax::SolaxUltraEntityMapper::new()),
+        )
+        .with_guard(guard(true));
+
+        assert!(adapter.read_state("solax_80").await.is_err());
     }
 
     /// Master `solax_80` with its core reads; the SOC flat (updated `soc_age_s` ago)
@@ -2823,13 +2965,17 @@ mod tests {
             let adapter = battery_weights_adapter(server.url());
             start_log_capture();
             for _ in 0..3 {
-                let error = adapter.read_state("solax_80").await.unwrap_err();
-                assert!(
-                    format!("{error:#}").contains("combined battery SOC"),
-                    "{master:?} {error:#}"
-                );
+                // The slave is not used: the master runs on its own 40 %
+                let state = adapter.read_state("solax_80").await.unwrap();
+                assert!((state.battery_soc - 40.0).abs() < 0.01, "{master:?}");
             }
             let logs = captured_logs();
+            assert_eq!(
+                logs.matches("Combined battery SOC of solax_80 unknown")
+                    .count(),
+                1,
+                "{master:?} {logs}"
+            );
             assert_eq!(
                 logs.matches(
                     "Extra battery SOC sensor.solax_81_battery_capacity for solax_80 unreadable"
@@ -2850,11 +2996,9 @@ mod tests {
             let mut server = Server::new_async().await;
             pair_with_flat_slave(&mut server, ("0", "-3000"), slave, 15 * 60).await;
             let adapter = battery_weights_adapter(server.url());
-            let error = adapter.read_state("solax_80").await.unwrap_err();
-            assert!(
-                format!("{error:#}").contains("combined battery SOC"),
-                "{slave:?} {error:#}"
-            );
+            let state = adapter.read_state("solax_80").await.unwrap();
+            assert!((state.battery_soc - 40.0).abs() < 0.01, "{slave:?}");
+            assert!(adapter.pair_soc_degraded.lock().contains("solax_80"));
             assert!(adapter.standby_units.lock().is_empty(), "{slave:?}");
         }
     }

@@ -409,6 +409,9 @@ impl VendorEntityMapper for SolaxEntityMapper {
     }
 }
 
+/// Battery modules per SolaX Ultra whose SOC sensors are tried when the total is unreadable
+const ULTRA_BATTERY_MODULES: u8 = 4;
+
 /// Solax Ultra-specific entity mapper for Home Assistant integration
 /// Uses different battery capacity sensor name: battery_total_capacity_charge
 #[derive(Debug, Clone, Default)]
@@ -475,6 +478,14 @@ impl VendorEntityMapper for SolaxUltraEntityMapper {
     fn get_battery_soc_entity(&self, inverter_id: &str) -> String {
         // Solax Ultra uses different sensor name
         format!("sensor.{inverter_id}_battery_total_capacity_charge")
+    }
+
+    fn get_battery_soc_fallback_entities(&self, inverter_id: &str) -> Vec<String> {
+        // The battery modules of one Ultra. The integration can lose the total after an HA
+        // restart while the modules still read (Jakub, 2026-12-10).
+        (1..=ULTRA_BATTERY_MODULES)
+            .map(|n| format!("sensor.{inverter_id}_battery_{n}_capacity_charge"))
+            .collect()
     }
 
     fn get_grid_power_entity(&self, inverter_id: &str) -> String {

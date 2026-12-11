@@ -336,6 +336,12 @@ pub trait VendorEntityMapper: Send + Sync {
     /// Example: "sensor.{inverter_id}_battery_capacity"
     fn get_battery_soc_entity(&self, _inverter_id: &str) -> String;
 
+    /// Per-module SOC sensors whose mean stands in for the SOC entity while it is unreadable
+    /// (Optional). Empty when the vendor has none.
+    fn get_battery_soc_fallback_entities(&self, _inverter_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Get the entity ID for grid power sensor (Required)
     /// Example: "sensor.{inverter_id}_grid_power"
     fn get_grid_power_entity(&self, _inverter_id: &str) -> String;

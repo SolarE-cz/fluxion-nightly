@@ -181,9 +181,15 @@ live. A unit in standby is the exception: with its battery and PV power both wit
 SOC cannot move, so it is used even with every heartbeat flat (a slave at its SOC floor at night).
 Standby is believed only while the master shows at most 200 W of PV and is not charging (battery at
 most +50 W); otherwise the unit would be moving too, so it counts as not live. FluxION holds the
-last combined SOC for up to 10 minutes while a unit is unreadable; after that it takes no new
-inverter state until the unit is readable again, rather than use the master's own SOC (several kWh
-off the pair's). A master that is not live fails the state read too. The state's age counts from the
+last combined SOC for up to 10 minutes while a unit is unreadable. After that it uses the master's
+own SOC and keeps commanding the master (one WARN), until the unit is readable again (one INFO). The
+unit's own BMS still protects its battery. A master that is not live fails the state read.
+
+On a SolaX Ultra, when `battery_total_capacity_charge` of the master or a unit is unreadable,
+FluxION uses the mean of that inverter's battery module sensors (`battery_1_capacity_charge` to
+`battery_4_capacity_charge`, whichever read 0–100 %), with one WARN. The integration can lose the
+total after a Home Assistant restart while the modules still read. With no module readable either,
+that SOC is unreadable. The state's age counts from the
 master's newest heartbeat. With no new data for over 120 s FluxION writes no planned mode, and ends
 a running force charge, force discharge or HOLD once with the default mode (Self-Use, or Back Up in
 the Back Up default). With direct VPP control that end is VPP mode 0, followed by the default work
