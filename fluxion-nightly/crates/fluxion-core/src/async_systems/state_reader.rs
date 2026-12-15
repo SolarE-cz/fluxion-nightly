@@ -19,6 +19,21 @@ use crate::{InverterDataSourceResource, components::*};
 /// Collects data every 15 minutes to build historical charts
 const HISTORY_COLLECTION_INTERVAL_SECS: u64 = 15 * 60;
 
+/// Whether the SOC's bounds straddle the charge ceiling: a lower bound (`battery_soc`, the lowest
+/// battery module on a module fallback) below `max_battery_soc` and an upper bound
+/// (`battery_soc_high`, the highest module) at or above it. The true SOC may then be above the
+/// ceiling while the SOC reads below it, so it counts as an estimate: the executor ends a running
+/// force charge and starts none, on every control path (#740).
+pub fn straddles_charge_ceiling(
+    state: &crate::traits::GenericInverterState,
+    max_battery_soc: f32,
+) -> bool {
+    state.battery_soc < max_battery_soc
+        && state
+            .battery_soc_high
+            .is_some_and(|high| high >= max_battery_soc)
+}
+
 /// Initialize inverter state reader resource and timer
 /// Replaces the complex channel spawning with simple resources
 pub fn setup_inverter_state_reader(
@@ -39,6 +54,7 @@ pub fn read_inverter_states_system(
     state_reader: Res<crate::resources::InverterStateReader>,
     state_timer: ResMut<crate::resources::StateReadTimer>,
     clock: Option<Res<crate::resources::ClockResource>>,
+    system_config: Option<Res<fluxion_types::config::SystemConfig>>,
     mut commands: Commands,
     mut inverters: Query<(Entity, &Inverter, Option<&mut RawInverterState>)>,
 ) {
@@ -53,7 +69,19 @@ pub fn read_inverter_states_system(
     // Read state for each inverter directly
     for (entity, inverter, existing_state) in inverters.iter_mut() {
         match state_reader.read_state(&inverter.id) {
-            Ok(state) => {
+            Ok(mut state) => {
+                if let Some(config) = system_config.as_deref()
+                    && straddles_charge_ceiling(&state, config.control_config.max_battery_soc)
+                {
+                    debug!(
+                        "SOC of {} between {:.1} % and {:.1} % straddles max_battery_soc {:.1} %: an estimate",
+                        inverter.id,
+                        state.battery_soc,
+                        state.battery_soc_high.unwrap_or(state.battery_soc),
+                        config.control_config.max_battery_soc
+                    );
+                    state.battery_soc_uncertain = true;
+                }
                 debug!(
                     "✅ Retrieved state for {}: SOC={:.1}%",
                     inverter.id, state.battery_soc
@@ -348,5 +376,33 @@ pub fn decompose_inverter_state(
         } else {
             commands.entity(entity).insert(temperatures);
         }
+    }
+}
+
+#[cfg(test)]
+mod charge_ceiling_tests {
+    use super::straddles_charge_ceiling;
+    use crate::traits::GenericInverterState;
+
+    fn state(soc: f32, high: Option<f32>) -> GenericInverterState {
+        GenericInverterState {
+            battery_soc: soc,
+            battery_soc_high: high,
+            ..Default::default()
+        }
+    }
+
+    /// #740: module bounds 60..85 % straddle an 80 % ceiling: an estimate. Both below, both at or
+    /// above it, or an exact SOC (no upper bound) do not.
+    #[test]
+    fn bounds_straddling_the_ceiling_are_an_estimate() {
+        assert!(straddles_charge_ceiling(&state(60.0, Some(85.0)), 80.0));
+        assert!(straddles_charge_ceiling(&state(60.0, Some(80.0)), 80.0));
+        assert!(!straddles_charge_ceiling(&state(60.0, Some(79.0)), 80.0));
+        assert!(!straddles_charge_ceiling(&state(80.0, Some(90.0)), 80.0));
+        assert!(!straddles_charge_ceiling(&state(79.0, None), 80.0));
+        // The default ceiling: a full module with the others below it
+        assert!(straddles_charge_ceiling(&state(70.0, Some(100.0)), 100.0));
+        assert!(!straddles_charge_ceiling(&state(100.0, None), 100.0));
     }
 }

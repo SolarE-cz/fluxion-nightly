@@ -18,6 +18,45 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+/// Where a web UI config change is saved (#731). The web API holds the config in the ECS shape
+/// (`SystemConfig` JSON); start-up reads `/data/config.json` in the add-on's own shape. The store
+/// maps each change onto that shape, so the web API never writes the file itself.
+pub trait ConfigStore: Send + Sync {
+    /// Save `changes`: only the keys this update changed, in the ECS shape. Returns the dotted
+    /// paths the stored config has no place for (not saved).
+    ///
+    /// # Errors
+    /// A message when nothing could be saved
+    fn save_changes(&self, changes: &serde_json::Value) -> Result<Vec<String>, String>;
+}
+
+/// The config the web API starts with and where its changes are saved
+#[derive(Clone, Default)]
+pub struct WebConfig {
+    /// Running configuration in the ECS shape (`SystemConfig` JSON)
+    pub config: serde_json::Value,
+    /// Saves web changes; `None` keeps them in memory only
+    pub store: Option<Arc<dyn ConfigStore>>,
+}
+
+impl std::fmt::Debug for WebConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebConfig")
+            .field("config", &"<Value>")
+            .field("store", &self.store.is_some())
+            .finish()
+    }
+}
+
+impl From<serde_json::Value> for WebConfig {
+    fn from(config: serde_json::Value) -> Self {
+        Self {
+            config,
+            store: None,
+        }
+    }
+}
+
 /// Shared state for config API endpoints
 #[derive(Clone)]
 pub struct ConfigApiState {
@@ -25,8 +64,10 @@ pub struct ConfigApiState {
     pub config: Arc<RwLock<serde_json::Value>>,
     /// Configuration the process started with (startup-only settings are compared against it)
     pub startup_config: serde_json::Value,
-    /// Path to persistent config file
+    /// Path to persistent config file (read for its metadata only)
     pub config_path: String,
+    /// Saves web changes in the shape start-up reads (#731)
+    pub store: Option<Arc<dyn ConfigStore>>,
     /// Sender for config update events to ECS
     pub config_update_sender: Option<fluxion_core::ConfigUpdateSender>,
     /// The run's direct VPP mode path, shown as `control.vpp_direct_path` (runtime state only:
@@ -40,6 +81,7 @@ impl std::fmt::Debug for ConfigApiState {
             .field("config", &"<RwLock>")
             .field("startup_config", &"<Value>")
             .field("config_path", &self.config_path)
+            .field("store", &self.store.is_some())
             .field("config_update_sender", &self.config_update_sender.is_some())
             .field("vpp_path", &self.vpp_path)
             .finish()
@@ -57,9 +99,17 @@ impl ConfigApiState {
             startup_config: config.clone(),
             config: Arc::new(RwLock::new(config)),
             config_path: config_path.into(),
+            store: None,
             config_update_sender,
             vpp_path: fluxion_core::vpp::served_path(),
         }
+    }
+
+    /// Save web changes through `store`
+    #[must_use]
+    pub fn with_store(mut self, store: Option<Arc<dyn ConfigStore>>) -> Self {
+        self.store = store;
+        self
     }
 
     /// Use this mode path state (tests; the server takes the registered one)
@@ -363,11 +413,28 @@ fn filter_update(
     }
 }
 
-/// The `config` object of the persisted file, if the file exists and parses
-fn read_stored_config(path: &str) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut file: serde_json::Value = serde_json::from_str(&text).ok()?;
-    file.get_mut("config").map(serde_json::Value::take)
+/// The keys of `after` whose value differs from `before`, nested as in `after` (arrays and scalars
+/// whole); `None` when nothing changed
+fn changed_keys(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    match (before, after) {
+        (serde_json::Value::Object(old), serde_json::Value::Object(new)) => {
+            let changed: serde_json::Map<String, serde_json::Value> = new
+                .iter()
+                .filter_map(|(key, value)| {
+                    let change = match old.get(key) {
+                        Some(previous) => changed_keys(previous, value)?,
+                        None => value.clone(),
+                    };
+                    Some((key.clone(), change))
+                })
+                .collect();
+            (!changed.is_empty()).then_some(serde_json::Value::Object(changed))
+        }
+        _ => (before != after).then(|| after.clone()),
+    }
 }
 
 /// Scan #46, #49: `control.auto_unlock_inverter` (the inverter actuation guard) is taken once at
@@ -543,40 +610,35 @@ pub async fn update_config_handler(
 
     // Update in-memory config with the filtered update
     let mut current_config = state.config.write();
-    validation::merge_json(&mut current_config, update.clone());
+    let before = current_config.clone();
+    validation::merge_json(&mut current_config, update);
 
-    // Persist on top of the stored file, so keys the web API does not write keep their stored values
-    let mut persisted_config =
-        read_stored_config(&state.config_path).unwrap_or_else(|| current_config.clone());
-    validation::merge_json(&mut persisted_config, update);
-
-    // Save to persistent storage (optional when running outside HA)
-    let persisted = serde_json::json!({
-        "config": persisted_config,
-        "metadata": {
-            "last_modified": chrono::Utc::now().to_rfc3339(),
-            "modified_by": "web_ui",
-            "version": "1.0.0"
+    // Save only what changed, through the store, in the shape start-up reads (#731)
+    let mut validation = validation;
+    let changes = changed_keys(&before, &current_config);
+    if let (Some(changes), Some(store)) = (&changes, &state.store) {
+        let unsaved = match store.save_changes(changes) {
+            Ok(unsaved) => unsaved,
+            Err(e) => {
+                warn!("Configuration updated in memory only, save failed: {e}");
+                vec![format!("not saved: {e}")]
+            }
+        };
+        if unsaved.is_empty() {
+            info!("✅ Configuration updated and saved");
+        } else {
+            warn!("Configuration change not kept after a restart: {unsaved:?}");
+            validation.warnings.push(ValidationIssue {
+                field: "config".to_owned(),
+                message: format!(
+                    "Applied now, but not kept after a restart: {}",
+                    unsaved.join(", ")
+                ),
+                severity: "warning".to_owned(),
+            });
         }
-    });
-
-    match std::fs::write(
-        &state.config_path,
-        serde_json::to_string_pretty(&persisted).unwrap(),
-    ) {
-        Ok(()) => {
-            info!(
-                "✅ Configuration updated and saved to {}",
-                state.config_path
-            );
-        }
-        Err(e) => {
-            // When running outside HA, persistence may fail - that's OK
-            info!(
-                "Configuration updated in memory (persistence skipped: {})",
-                e
-            );
-        }
+    } else if changes.is_some() {
+        info!("Configuration updated in memory (no config store)");
     }
 
     // Send ConfigUpdateEvent to ECS if sender is available
@@ -822,26 +884,29 @@ mod tests {
         );
     }
 
-    /// Handler state over a temp config file, optionally pre-filled with a stored `config` object
-    fn handler_state(
-        stored_config: Option<serde_json::Value>,
-    ) -> (ConfigApiState, tempfile::TempDir) {
+    /// Records the changes the handler saves
+    #[derive(Default)]
+    struct RecordingStore(parking_lot::Mutex<Vec<serde_json::Value>>);
+
+    impl ConfigStore for RecordingStore {
+        fn save_changes(&self, changes: &serde_json::Value) -> Result<Vec<String>, String> {
+            self.0.lock().push(changes.clone());
+            Ok(Vec::new())
+        }
+    }
+
+    /// Handler state over the default config, saving into a recording store
+    fn handler_state() -> (ConfigApiState, Arc<RecordingStore>) {
         let current = serde_json::to_value(crate::validation::tests::default_config()).unwrap();
-        handler_state_from(current, stored_config)
+        handler_state_from(current)
     }
 
     /// Handler state whose startup and running config are `current`
-    fn handler_state_from(
-        current: serde_json::Value,
-        stored_config: Option<serde_json::Value>,
-    ) -> (ConfigApiState, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        if let Some(config) = stored_config {
-            std::fs::write(&path, json!({"config": config, "metadata": {}}).to_string()).unwrap();
-        }
-        let state = ConfigApiState::new(current, path.to_string_lossy().into_owned(), None);
-        (state, dir)
+    fn handler_state_from(current: serde_json::Value) -> (ConfigApiState, Arc<RecordingStore>) {
+        let store = Arc::new(RecordingStore::default());
+        let state = ConfigApiState::new(current, "/nonexistent/config.json", None)
+            .with_store(Some(store.clone() as Arc<dyn ConfigStore>));
+        (state, store)
     }
 
     async fn post_update(
@@ -860,10 +925,9 @@ mod tests {
         response
     }
 
-    /// The `config` object written to the file
-    fn persisted(state: &ConfigApiState) -> serde_json::Value {
-        let text = std::fs::read_to_string(&state.config_path).unwrap();
-        serde_json::from_str::<serde_json::Value>(&text).unwrap()["config"].clone()
+    /// The changes of the last save
+    fn persisted(store: &RecordingStore) -> serde_json::Value {
+        store.0.lock().last().cloned().expect("nothing was saved")
     }
 
     /// Scan #49: the handler refuses an auto-unlock change, saves nothing and keeps the running value
@@ -871,7 +935,7 @@ mod tests {
     async fn auto_unlock_change_is_refused_by_the_handler_and_nothing_is_saved() {
         let mut current = serde_json::to_value(crate::validation::tests::default_config()).unwrap();
         current["control"]["auto_unlock_inverter"] = json!(true);
-        let (state, _dir) = handler_state_from(current, None);
+        let (state, store) = handler_state_from(current);
         let response =
             post_update(&state, json!({"control": {"auto_unlock_inverter": false}})).await;
         assert!(!response.success);
@@ -879,10 +943,7 @@ mod tests {
             response.validation.errors[0].field,
             "control.auto_unlock_inverter"
         );
-        assert!(
-            !std::path::Path::new(&state.config_path).exists(),
-            "refused update was saved"
-        );
+        assert!(store.0.lock().is_empty(), "refused update was saved");
         assert_eq!(
             state.config.read()["control"]["auto_unlock_inverter"],
             json!(true)
@@ -896,17 +957,14 @@ mod tests {
         let mut current = serde_json::to_value(crate::validation::tests::default_config()).unwrap();
         current["control"]["vpp_direct_enabled"] = json!(true);
         current["control"]["auto_unlock_inverter"] = json!(true);
-        let (state, _dir) = handler_state_from(current, None);
+        let (state, store) = handler_state_from(current);
         let response = post_update(&state, json!({"control": {"vpp_direct_enabled": false}})).await;
         assert!(!response.success);
         assert_eq!(
             response.validation.errors[0].field,
             "control.vpp_direct_enabled"
         );
-        assert!(
-            !std::path::Path::new(&state.config_path).exists(),
-            "refused update was saved"
-        );
+        assert!(store.0.lock().is_empty(), "refused update was saved");
         assert_eq!(
             state.config.read()["control"]["vpp_direct_enabled"],
             json!(true)
@@ -930,35 +988,72 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_keys_are_not_persisted() {
-        let (state, _dir) = handler_state(None);
+        let (state, store) = handler_state();
         let update = json!({
             "system": {"update_interval_secs": 30, "bogus": 1},
             "bogus_top": {"x": 1}
         });
         assert!(post_update(&state, update).await.success);
-        let config = persisted(&state);
-        assert_eq!(config["system"]["update_interval_secs"], 30);
-        assert!(config["system"].get("bogus").is_none());
-        assert!(config.get("bogus_top").is_none());
+        assert_eq!(
+            persisted(&store),
+            json!({"system": {"update_interval_secs": 30}})
+        );
     }
 
     #[tokio::test]
     async fn known_keys_are_persisted() {
-        let (state, _dir) = handler_state(None);
+        let (state, store) = handler_state();
         assert!(
             post_update(&state, json!({"system": {"update_interval_secs": 45}}))
                 .await
                 .success
         );
-        assert_eq!(persisted(&state)["system"]["update_interval_secs"], 45);
+        assert_eq!(persisted(&store)["system"]["update_interval_secs"], 45);
+    }
+
+    /// #731: the web UI posts the whole served config back; only the keys that changed reach the
+    /// store, and an update that changes nothing saves nothing
+    #[tokio::test]
+    async fn only_changed_keys_are_saved() {
+        let (state, store) = handler_state();
+        let mut whole = state.served_config();
+        whole["pricing"]["spot_buy_fee_czk"] = json!(0.9);
+        assert!(post_update(&state, whole.clone()).await.success);
+        assert_eq!(
+            persisted(&store),
+            json!({"pricing": {"spot_buy_fee_czk": 0.9}})
+        );
+        assert!(post_update(&state, whole).await.success);
+        assert_eq!(store.0.lock().len(), 1, "an unchanged config was saved");
+    }
+
+    /// A store that fails keeps the change in memory and says it was not saved
+    #[tokio::test]
+    async fn a_failed_save_is_reported_as_a_warning() {
+        struct Failing;
+        impl ConfigStore for Failing {
+            fn save_changes(&self, _: &serde_json::Value) -> Result<Vec<String>, String> {
+                Err("disk full".to_owned())
+            }
+        }
+        let current = serde_json::to_value(crate::validation::tests::default_config()).unwrap();
+        let state = ConfigApiState::new(current, "/nonexistent/config.json", None)
+            .with_store(Some(Arc::new(Failing) as Arc<dyn ConfigStore>));
+        let response = post_update(&state, json!({"system": {"update_interval_secs": 45}})).await;
+        assert!(response.success);
+        assert!(
+            response
+                .validation
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("disk full"))
+        );
+        assert_eq!(state.config.read()["system"]["update_interval_secs"], 45);
     }
 
     #[tokio::test]
-    async fn protected_keys_are_not_persisted_and_stored_values_survive() {
-        let mut stored = serde_json::to_value(crate::validation::tests::default_config()).unwrap();
-        stored["system"]["ha_token"] = json!("orig-token");
-        stored["system"]["ha_base_url"] = json!("http://ha.local");
-        let (state, _dir) = handler_state(Some(stored));
+    async fn protected_keys_are_not_persisted() {
+        let (state, store) = handler_state();
 
         let update = json!({
             "system": {
@@ -970,11 +1065,10 @@ mod tests {
         });
         assert!(post_update(&state, update).await.success);
 
-        let config = persisted(&state);
-        assert_eq!(config["system"]["update_interval_secs"], 30);
-        assert_eq!(config["system"]["ha_token"], "orig-token");
-        assert_eq!(config["system"]["ha_base_url"], "http://ha.local");
-        assert!(config.get("server_heartbeat").is_none());
+        assert_eq!(
+            persisted(&store),
+            json!({"system": {"update_interval_secs": 30}})
+        );
         let in_memory = state.config.read();
         assert!(in_memory["system"].get("ha_token").is_none());
     }
@@ -1022,13 +1116,12 @@ mod tests {
             inverter("master", &json!({"master": {"slave_ids": []}}))
         ]);
         for inverters in [master_slave, independent_master] {
-            let (state, _dir) = handler_state(None);
+            let (state, store) = handler_state();
             let response = post_update(&state, json!({"inverters": inverters.clone()})).await;
             assert!(response.success, "{:?}", response.error);
-            let config = persisted(&state);
-            assert_eq!(config["inverters"], inverters);
-            serde_json::from_value::<SystemConfig>(config.clone())
-                .expect("persisted config parses as SystemConfig");
+            assert_eq!(persisted(&store)["inverters"], inverters);
+            serde_json::from_value::<SystemConfig>(state.config.read().clone())
+                .expect("running config parses as SystemConfig");
 
             // A second save of another setting still succeeds and keeps the topology
             assert!(
@@ -1036,10 +1129,11 @@ mod tests {
                     .await
                     .success
             );
-            let config = persisted(&state);
-            assert_eq!(config["inverters"], inverters);
-            serde_json::from_value::<SystemConfig>(config)
-                .expect("second save still parses as SystemConfig");
+            assert_eq!(
+                persisted(&store),
+                json!({"system": {"update_interval_secs": 40}})
+            );
+            assert_eq!(state.config.read()["inverters"], inverters);
         }
     }
 
@@ -1048,7 +1142,7 @@ mod tests {
     async fn max_battery_soc_warns_against_the_startup_value() {
         let mut startup = serde_json::to_value(crate::validation::tests::default_config()).unwrap();
         startup["control"]["max_battery_soc"] = json!(90.0);
-        let (state, _dir) = handler_state_from(startup, None);
+        let (state, _store) = handler_state_from(startup);
         let warned = |response: &UpdateConfigResponse| {
             response
                 .validation

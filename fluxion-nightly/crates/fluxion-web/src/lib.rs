@@ -21,7 +21,7 @@ mod user_control_api;
 mod validation;
 
 pub use backtest::BacktestState;
-pub use config_api::ConfigApiState;
+pub use config_api::{ConfigApiState, ConfigStore, WebConfig};
 pub use peer_guard::AccessMode;
 pub use plugin_api::PluginApiState;
 pub use remote_access::{
@@ -255,7 +255,7 @@ pub async fn start_web_server(
     query_sender: WebQuerySender,
     i18n: Arc<I18n>,
     port: u16,
-    config_json: serde_json::Value,
+    config_json: impl Into<WebConfig>,
     config_update_sender: Option<ConfigUpdateSender>,
     backtest_state: Option<BacktestState>,
     plugin_api_state: Option<PluginApiState>,
@@ -313,7 +313,7 @@ pub async fn start_web_server(
 pub(crate) fn build_router(
     query_sender: WebQuerySender,
     i18n: &Arc<I18n>,
-    config_json: serde_json::Value,
+    config_json: impl Into<WebConfig>,
     config_update_sender: Option<ConfigUpdateSender>,
     backtest_state: Option<BacktestState>,
     plugin_api_state: Option<PluginApiState>,
@@ -336,8 +336,13 @@ pub(crate) fn build_router(
         i18n: i18n.clone(),
         user_control_state,
     };
+    let WebConfig {
+        config: config_json,
+        store: config_store,
+    } = config_json.into();
     let config_state =
-        config_api::ConfigApiState::new(config_json, "/data/config.json", config_update_sender);
+        config_api::ConfigApiState::new(config_json, "/data/config.json", config_update_sender)
+            .with_store(config_store);
 
     let mut app = Router::new()
         .route("/", get(index_handler))

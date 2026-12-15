@@ -63,8 +63,17 @@ pub struct HomeAssistantInverterAdapter {
     standby_units: Mutex<std::collections::HashSet<String>>,
     /// Prefixes whose SOC entity is unreadable and whose lowest module SOC is used (WARN once each)
     soc_fallback_warned: Mutex<std::collections::HashSet<String>>,
+    /// Per prefix on the module fallback: whether its last module SOC was an estimate
+    soc_fallback_status: Mutex<HashMap<String, bool>>,
+    /// Battery modules that have answered once: a 404 for one of them later is an unreadable
+    /// module, not a missing one (#740 review)
+    seen_soc_modules: Mutex<std::collections::HashSet<String>>,
+    /// Per prefix on the module fallback: frozen-value check
+    module_motion: Mutex<HashMap<String, ModuleMotion>>,
+    /// Per prefix: when its battery modules were last listed while the SOC entity read
+    module_inventory_at: Mutex<HashMap<String, std::time::Instant>>,
     /// Battery module SOC entities HA does not have (404): not asked again
-    missing_soc_modules: Mutex<std::collections::HashSet<String>>,
+    missing_soc_modules: Mutex<HashMap<String, std::time::Instant>>,
     /// Inverters running on their own SOC because a parallel unit's SOC is unknown past
     /// `PAIR_SOC_HOLD_SECS` (WARN once each, INFO when the combined SOC is back)
     pair_soc_degraded: Mutex<std::collections::HashSet<String>>,
@@ -129,6 +138,28 @@ const PAIR_SOC_HOLD_SECS: i64 = 600;
 const SOC_MODULE_DEADLINE: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
+/// Battery energy (Wh, charge or discharge) after which module SOC values that have not changed
+/// are frozen: an estimate (#740 review). 2 kWh moves an Ultra unit of up to 100 kWh by at least 2 %,
+/// and HA shows the module SOC in whole percent.
+const SOC_MODULE_FROZEN_WH: f32 = if cfg!(test) { 1.0 } else { 2000.0 };
+
+/// Battery power below which a read adds nothing to `SOC_MODULE_FROZEN_WH`: standby noise
+const SOC_MODULE_MOTION_MIN_W: f32 = 200.0;
+
+/// How often the battery modules are listed while the SOC entity reads, so the fallback knows
+/// every installed module before it is needed (#740 review)
+const SOC_MODULE_INVENTORY_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 600 });
+
+/// Longest gap between two module reads that counts towards `SOC_MODULE_FROZEN_WH`: the battery
+/// power is a sample, so a longer gap adds at most this much time
+const SOC_MODULE_MOTION_MAX_GAP: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A battery module HA answered 404 for is asked again after this long, so one that appears later
+/// counts (#740 review)
+const SOC_MODULE_MISSING_RECHECK: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 600 });
+
 /// The newest heartbeat time of a live `prefix` (None when not age-checked), else an error
 fn require_live(prefix: &str, liveness: Liveness) -> Result<Option<DateTime<Utc>>> {
     match liveness {
@@ -139,6 +170,28 @@ fn require_live(prefix: &str, liveness: Liveness) -> Result<Option<DateTime<Utc>
             newest.map_or_else(|| "unreadable".to_owned(), |age| format!("{age} s ago"))
         ),
     }
+}
+
+/// The SOC of one unit: `soc` for floors and energy, `high` for the charge ceiling. On the
+/// module fallback `soc` is the lowest module and `high` the highest; else both are the SOC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SocReading {
+    soc: f32,
+    high: f32,
+    uncertain: bool,
+}
+
+/// Module SOC values of one unit on the fallback, and the battery energy moved since they last
+/// changed (frozen-value check)
+#[derive(Debug, Clone)]
+struct ModuleMotion {
+    /// The last value each module read (`None`: it has not read yet)
+    values: Vec<Option<f32>>,
+    /// Net energy (Wh, charge positive) since `values` last changed
+    moved_wh: f32,
+    /// Largest |`moved_wh`| since `values` last changed: frozen stays frozen until a module moves
+    peak_wh: f32,
+    at: std::time::Instant,
 }
 
 /// Usable capacities that weight the SOC an inverter reports
@@ -279,7 +332,11 @@ impl HomeAssistantInverterAdapter {
             battery_soc_warned: Mutex::new(std::collections::HashSet::new()),
             battery_soc_last_good: Mutex::new(HashMap::new()),
             soc_fallback_warned: Mutex::new(std::collections::HashSet::new()),
-            missing_soc_modules: Mutex::new(std::collections::HashSet::new()),
+            soc_fallback_status: Mutex::new(HashMap::new()),
+            seen_soc_modules: Mutex::new(std::collections::HashSet::new()),
+            module_motion: Mutex::new(HashMap::new()),
+            module_inventory_at: Mutex::new(HashMap::new()),
+            missing_soc_modules: Mutex::new(HashMap::new()),
             pair_soc_degraded: Mutex::new(std::collections::HashSet::new()),
             heartbeats: Mutex::new(HashMap::new()),
             heartbeat_discovery_warned: Mutex::new(std::collections::HashSet::new()),
@@ -459,26 +516,29 @@ impl HomeAssistantInverterAdapter {
     async fn read_battery_soc(
         &self,
         inverter_id: &str,
-        own_soc: f32,
-        own_uncertain: bool,
+        own: SocReading,
         master_quiet: bool,
-    ) -> Result<(f32, Vec<(String, f32)>, bool)> {
+    ) -> Result<(SocReading, Vec<(String, f32)>)> {
+        let own_soc = own.soc;
+        let own_uncertain = own.uncertain;
         let Some(weights) = self.battery_soc_weights.get(inverter_id) else {
-            return Ok((own_soc, Vec::new(), own_uncertain));
+            return Ok((own, Vec::new()));
         };
         let now = Utc::now();
         let mut readings = Vec::with_capacity(weights.extras.len());
         let mut unreadable = Vec::new();
         let mut uncertain = own_uncertain;
         let mut read_sum = 0.0;
+        let mut high_sum = 0.0;
         for (prefix, kwh) in &weights.extras {
             let entity = self.mapper.get_battery_soc_entity(prefix);
             match self.read_extra_soc(prefix, now, master_quiet).await {
-                Ok((soc, unit_uncertain)) => {
+                Ok(unit) => {
                     self.battery_soc_warned.lock().remove(&entity);
-                    uncertain |= unit_uncertain;
-                    read_sum += soc * kwh;
-                    readings.push((prefix.clone(), soc));
+                    uncertain |= unit.uncertain;
+                    read_sum += unit.soc * kwh;
+                    high_sum += unit.high * kwh;
+                    readings.push((prefix.clone(), unit.soc));
                 }
                 Err(e) => {
                     if self.battery_soc_warned.lock().insert(entity.clone()) {
@@ -498,6 +558,7 @@ impl HomeAssistantInverterAdapter {
         let total_kwh = weights.own_kwh + extras_kwh;
         if unreadable.is_empty() && total_kwh.is_finite() && total_kwh > 0.0 {
             let combined = (own_soc * weights.own_kwh + read_sum) / total_kwh;
+            let high = (own.high * weights.own_kwh + high_sum) / total_kwh;
             // Only a reading from the vendor SOC entities refreshes the hold: never an estimate
             if !uncertain {
                 self.battery_soc_last_good
@@ -509,13 +570,27 @@ impl HomeAssistantInverterAdapter {
                     "[ADAPTER] Combined battery SOC of {inverter_id} readable again: {combined:.1} %"
                 );
             }
-            return Ok((combined, readings, uncertain));
+            return Ok((
+                SocReading {
+                    soc: combined,
+                    high: high.max(combined),
+                    uncertain,
+                },
+                readings,
+            ));
         }
         let held = self.battery_soc_last_good.lock().get(inverter_id).copied();
         if let Some((soc, at)) = held
             && (now - at).num_seconds() <= PAIR_SOC_HOLD_SECS
         {
-            return Ok((soc, Vec::new(), true));
+            return Ok((
+                SocReading {
+                    soc,
+                    high: soc,
+                    uncertain: true,
+                },
+                Vec::new(),
+            ));
         }
         // The units that did read count with their SOC, the unreadable ones as empty
         let own_energy_soc = if total_kwh.is_finite() && total_kwh > 0.0 {
@@ -538,16 +613,32 @@ impl HomeAssistantInverterAdapter {
                 own_soc
             );
         }
-        Ok((own_energy_soc, Vec::new(), true))
+        Ok((
+            SocReading {
+                soc: own_energy_soc,
+                high: own_energy_soc,
+                uncertain: true,
+            },
+            Vec::new(),
+        ))
     }
 
-    /// The SOC of `prefix` and whether it is uncertain: its SOC entity, or while that is
-    /// unreadable the lowest of its battery modules' SOC (`get_battery_soc_fallback_entities`;
-    /// uncertain, WARN once, INFO when it is back). The lowest, not the mean: a module sensor is
-    /// not age-checked, and the lowest never overstates the energy. Modules HA does not have
-    /// (404) are not asked again; the module reads share `SOC_MODULE_DEADLINE`. Fails when
-    /// neither gives a finite SOC in 0..=100.
-    async fn read_soc(&self, prefix: &str) -> Result<(f32, bool)> {
+    /// The SOC of `prefix` (see `SocReading`): its SOC entity, or while that is unreadable its
+    /// battery modules (`get_battery_soc_fallback_entities`; WARN on the first fallback and on each
+    /// change of its status, INFO when the entity is back). On the fallback `soc` is the lowest
+    /// module (never overstates the energy, so floors hold) and `high` the highest (so the charge
+    /// ceiling holds).
+    ///
+    /// Every module of the unit read, and their values not frozen: a measured SOC, not an
+    /// estimate, so forced modes stay allowed (#735: Jakub's pair lost both totals after an HA
+    /// restart while all modules read; blocking force charge on that turned every planned grid
+    /// charge into a discharge). Liveness is checked by the callers (`ensure_live` for the master,
+    /// `read_extra_soc` for a parallel unit) as for the SOC entity. HA keeps `last_updated` of an
+    /// unchanged value, so a module is not age-checked itself; instead, module values unchanged
+    /// while the unit's battery moved `SOC_MODULE_FROZEN_WH` are frozen: an estimate. A module that
+    /// exists but does not read counts empty and makes the SOC an estimate. The module reads share
+    /// `SOC_MODULE_DEADLINE`. Fails when neither gives a finite SOC in 0..=100.
+    async fn read_soc(&self, prefix: &str) -> Result<SocReading> {
         let entity_id = self.mapper.get_battery_soc_entity(prefix);
         let primary = self.read_sensor_float(&entity_id).await.and_then(|soc| {
             anyhow::ensure!(
@@ -558,10 +649,33 @@ impl HomeAssistantInverterAdapter {
         });
         let error = match primary {
             Ok(soc) => {
-                if self.soc_fallback_warned.lock().remove(prefix) {
+                let was_warned = {
+                    let mut warned = self.soc_fallback_warned.lock();
+                    let mut statuses = self.soc_fallback_status.lock();
+                    statuses.remove(prefix);
+                    warned.remove(prefix)
+                };
+                self.module_motion.lock().remove(prefix);
+                // List the modules now and then, so a later fallback knows every installed one
+                let inventory_due = self
+                    .module_inventory_at
+                    .lock()
+                    .get(prefix)
+                    .is_none_or(|at| at.elapsed() >= SOC_MODULE_INVENTORY_EVERY);
+                if inventory_due {
+                    self.module_inventory_at
+                        .lock()
+                        .insert(prefix.to_owned(), std::time::Instant::now());
+                    self.read_soc_modules(prefix).await;
+                }
+                if was_warned {
                     info!("[ADAPTER] {entity_id} readable again: {soc} %");
                 }
-                return Ok((soc, false));
+                return Ok(SocReading {
+                    soc,
+                    high: soc,
+                    uncertain: false,
+                });
             }
             Err(e) => e,
         };
@@ -570,50 +684,158 @@ impl HomeAssistantInverterAdapter {
         let Some(lowest_read) = read.iter().copied().reduce(f32::min) else {
             return Err(error);
         };
+        let highest = read.iter().copied().reduce(f32::max).unwrap_or(lowest_read);
         // A module that exists but does not read may hold less than any that does: empty
         let unread = modules.len() - read.len();
         let lowest = if unread > 0 { 0.0 } else { lowest_read };
-        if self.soc_fallback_warned.lock().insert(prefix.to_owned()) {
+        let moved_wh = self.module_motion_wh(prefix, &modules).await;
+        let status = if unread > 0 {
+            format!("{unread} unreadable, counted empty: an estimate")
+        } else if moved_wh >= SOC_MODULE_FROZEN_WH {
+            format!(
+                "unchanged while the battery moved {:.1} kWh: frozen, an estimate",
+                moved_wh / 1000.0
+            )
+        } else {
+            "every module read: measured, not an estimate".to_owned()
+        };
+        let uncertain = unread > 0 || moved_wh >= SOC_MODULE_FROZEN_WH;
+        // WARN on the first fallback and on every change of its status
+        let changed = {
+            let mut warned = self.soc_fallback_warned.lock();
+            let mut statuses = self.soc_fallback_status.lock();
+            warned.insert(prefix.to_owned());
+            statuses.insert(prefix.to_owned(), uncertain) != Some(uncertain)
+        };
+        if changed {
             warn!(
-                "⚠️ [ADAPTER] {entity_id} unreadable ({error:#}); using the lowest of {} battery module SOC sensors ({unread} unreadable, counted empty): {lowest:.1} % (force charge and force discharge blocked)",
+                "⚠️ [ADAPTER] {entity_id} unreadable ({error:#}); using {} battery module SOC sensors: lowest {lowest:.1} %, highest {highest:.1} % ({status})",
                 modules.len()
             );
         }
-        Ok((lowest, true))
+        Ok(SocReading {
+            soc: lowest,
+            high: highest.max(lowest),
+            uncertain,
+        })
+    }
+
+    /// Net battery energy (Wh, charge minus discharge, as a magnitude) `prefix` moved since a
+    /// module last read a new value. The power is the unit's battery power entity at each read; one
+    /// that does not read adds nothing. Net, so short charge and discharge cycles that leave every
+    /// whole-percent module value where it was do not add up to a frozen module (#740 review 4).
+    /// The largest such net since the last change is returned: a reversal of the power does not
+    /// make frozen values trusted again; only a changed module value does (#740 review 5).
+    async fn module_motion_wh(&self, prefix: &str, modules: &[Option<f32>]) -> f32 {
+        let power_w = self
+            .read_sensor_float(&self.mapper.get_battery_power_entity(prefix))
+            .await
+            .ok()
+            .filter(|w| w.is_finite());
+        let now = std::time::Instant::now();
+        let mut motions = self.module_motion.lock();
+        let motion = motions
+            .entry(prefix.to_owned())
+            .or_insert_with(|| ModuleMotion {
+                values: modules.to_vec(),
+                moved_wh: 0.0,
+                peak_wh: 0.0,
+                at: now,
+            });
+        // Moved: a module that reads shows another value than it last read. One that stops
+        // reading and comes back with the same value has not moved (#740 review 6).
+        let moved = modules
+            .iter()
+            .zip(&motion.values)
+            .any(|(new, old)| matches!((new, old), (Some(new), Some(old)) if new != old));
+        // Remember the last value each module read
+        motion.values.resize(modules.len(), None);
+        for (known, new) in motion.values.iter_mut().zip(modules) {
+            if new.is_some() {
+                *known = *new;
+            }
+        }
+        if moved {
+            motion.moved_wh = 0.0;
+            motion.peak_wh = 0.0;
+        } else if let Some(power_w) = power_w.filter(|w| w.abs() >= SOC_MODULE_MOTION_MIN_W) {
+            let gap = now.duration_since(motion.at).min(SOC_MODULE_MOTION_MAX_GAP);
+            motion.moved_wh += power_w * gap.as_secs_f32() / 3600.0;
+            motion.peak_wh = motion.peak_wh.max(motion.moved_wh.abs());
+        }
+        motion.at = now;
+        motion.peak_wh
     }
 
     /// One entry per battery module of `prefix` that HA has: its finite 0..=100 SOC, or `None`
     /// when it does not read (an error, a bad value, or no answer within `SOC_MODULE_DEADLINE`).
     /// The modules are read concurrently under that one deadline, so a stalled module never hides
-    /// one that answers. A module HA answers 404 for is remembered and not asked again.
+    /// one that answers. A module HA answers 404 for is not asked again for
+    /// `SOC_MODULE_MISSING_RECHECK`, unless it answered before: then it is unreadable (`None`).
+    /// Modules are numbered without gaps, so one missing below a module HA has is installed and
+    /// unreadable too, even when it never answered (an add-on restart while it was gone).
     async fn read_soc_modules(&self, prefix: &str) -> Vec<Option<f32>> {
         let deadline = tokio::time::Instant::now() + SOC_MODULE_DEADLINE;
-        let entities: Vec<String> = self
-            .mapper
-            .get_battery_soc_fallback_entities(prefix)
-            .into_iter()
-            .filter(|entity| !self.missing_soc_modules.lock().contains(entity))
-            .collect();
-        let reads = entities.iter().map(|entity| {
-            tokio::time::timeout_at(deadline, self.client.get_state_optional(entity))
-        });
-        let mut modules = Vec::new();
-        for (entity, read) in entities
+        let entities = self.mapper.get_battery_soc_fallback_entities(prefix);
+        let asked: Vec<bool> = entities
             .iter()
-            .zip(futures_util::future::join_all(reads).await)
-        {
-            match read {
-                Ok(Ok(Some(state))) => modules.push(
-                    state
-                        .state
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|soc| soc.is_finite() && (0.0..=100.0).contains(soc)),
-                ),
-                Ok(Ok(None)) => {
-                    self.missing_soc_modules.lock().insert(entity.clone());
+            .map(|entity| {
+                self.missing_soc_modules
+                    .lock()
+                    .get(entity)
+                    .is_none_or(|at| at.elapsed() >= SOC_MODULE_MISSING_RECHECK)
+            })
+            .collect();
+        let reads = entities
+            .iter()
+            .zip(&asked)
+            .map(|(entity, asked)| async move {
+                if *asked {
+                    Some(
+                        tokio::time::timeout_at(deadline, self.client.get_state_optional(entity))
+                            .await,
+                    )
+                } else {
+                    None
                 }
-                Ok(Err(_)) | Err(_) => modules.push(None),
+            });
+        let reads = futures_util::future::join_all(reads).await;
+        // HA has the module: it answered now, or answered before
+        let present: Vec<bool> = entities
+            .iter()
+            .zip(&reads)
+            .map(|(entity, read)| {
+                !matches!(read, Some(Ok(Ok(None))) | None)
+                    || self.seen_soc_modules.lock().contains(entity)
+            })
+            .collect();
+        let last_present = present.iter().rposition(|p| *p);
+        let mut modules = Vec::new();
+        for (i, (entity, read)) in entities.iter().zip(reads).enumerate() {
+            match read {
+                Some(Ok(Ok(Some(state)))) => {
+                    self.missing_soc_modules.lock().remove(entity);
+                    self.seen_soc_modules.lock().insert(entity.clone());
+                    modules.push(
+                        state
+                            .state
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|soc| soc.is_finite() && (0.0..=100.0).contains(soc)),
+                    );
+                }
+                Some(Ok(Err(_)) | Err(_)) => modules.push(None),
+                // Gone now (404) or not asked (cached 404): unreadable if it answered before or
+                // a higher module is there, else not installed
+                Some(Ok(Ok(None))) | None => {
+                    if present[i] || last_present.is_some_and(|last| i < last) {
+                        modules.push(None);
+                    } else if read.is_some() {
+                        self.missing_soc_modules
+                            .lock()
+                            .insert(entity.clone(), std::time::Instant::now());
+                    }
+                }
             }
         }
         modules
@@ -631,8 +853,9 @@ impl HomeAssistantInverterAdapter {
         prefix: &str,
         now: DateTime<Utc>,
         master_quiet: bool,
-    ) -> Result<(f32, bool)> {
-        let (soc, uncertain) = self.read_soc(prefix).await?;
+    ) -> Result<SocReading> {
+        let reading = self.read_soc(prefix).await?;
+        let soc = reading.soc;
         let liveness = self.liveness(prefix, now).await?;
         if let Liveness::Stale(_) = liveness
             && master_quiet
@@ -643,11 +866,11 @@ impl HomeAssistantInverterAdapter {
                     "[ADAPTER] {prefix} in standby (battery {battery_w} W, PV {pv_w} W, no heartbeat for over {STATE_STALE_SECS} s): its SOC {soc} % is used as read"
                 );
             }
-            return Ok((soc, uncertain));
+            return Ok(reading);
         }
         require_live(prefix, liveness)?;
         self.standby_units.lock().remove(prefix);
-        Ok((soc, uncertain))
+        Ok(reading)
     }
 
     /// Battery and PV power of `prefix` when both read within `STANDBY_POWER_W` of 0
@@ -974,7 +1197,8 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
         // within STATE_STALE_SECS), or HA may be serving the values of a stalled integration.
         let now = Utc::now();
         let data_at = self.ensure_live(inverter_id, now).await?;
-        let (own_soc, own_uncertain) = self.read_soc(inverter_id).await?;
+        let own = self.read_soc(inverter_id).await?;
+        let own_soc = own.soc;
         let grid_power = self
             .read_sensor_float(&self.mapper.get_grid_power_entity(inverter_id))
             .await?;
@@ -990,11 +1214,15 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
         // Capacity-weighted with read-only parallel units' batteries (battery_extra_prefixes). A
         // unit's standby is believed only while this master shows no sun and no charge (R6-1).
         let master_quiet = pv_power <= STANDBY_MASTER_PV_MAX_W && battery_power <= STANDBY_POWER_W;
-        let (battery_soc, battery_units, battery_soc_uncertain) = self
-            .read_battery_soc(inverter_id, own_soc, own_uncertain, master_quiet)
+        let (battery_reading, battery_units) = self
+            .read_battery_soc(inverter_id, own, master_quiet)
             .await?;
+        let battery_soc = battery_reading.soc;
         let battery_soc_uncertain =
-            battery_soc_uncertain || self.soc_always_uncertain.contains(inverter_id);
+            battery_reading.uncertain || self.soc_always_uncertain.contains(inverter_id);
+        // An upper bound only where it is above the SOC (the module fallback)
+        let battery_soc_high =
+            (battery_reading.high > battery_soc + 0.05).then_some(battery_reading.high);
 
         // Read current work mode. ForceCharge may be a Manual sub-mode: read the sub-mode exactly,
         // and mark the value ambiguous when that entity cannot be read.
@@ -1149,6 +1377,7 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
             work_mode_ambiguous,
             work_mode_unknown,
             battery_soc_uncertain,
+            battery_soc_high,
             data_at,
             // Load & Grid detailed
             house_load_w,
@@ -2913,6 +3142,399 @@ mod tests {
         assert!(adapter.battery_soc_last_good.lock().is_empty());
     }
 
+    /// #735, Jakub 2026-12-14: both totals unavailable, every module of both units reads. That
+    /// is a measured SOC: not an estimate, so force charge stays allowed, and it refreshes the
+    /// held combined SOC.
+    #[tokio::test]
+    async fn ultra_soc_from_every_module_is_measured_not_an_estimate() {
+        let mut server = Server::new_async().await;
+        for (entity, state) in [
+            (
+                "sensor.solax_80_battery_total_capacity_charge",
+                "unavailable",
+            ),
+            ("sensor.solax_80_battery_1_capacity_charge", "30"),
+            ("sensor.solax_80_battery_2_capacity_charge", "30"),
+            (
+                "sensor.solax_81_battery_total_capacity_charge",
+                "unavailable",
+            ),
+            ("sensor.solax_81_battery_1_capacity_charge", "25"),
+            ("sensor.solax_81_battery_2_capacity_charge", "30"),
+        ] {
+            mock_entity(&mut server, entity, state, 0).await;
+        }
+        for unit in ["solax_80", "solax_81"] {
+            for module in [3, 4] {
+                server
+                    .mock(
+                        "GET",
+                        format!("/api/states/sensor.{unit}_battery_{module}_capacity_charge")
+                            .as_str(),
+                    )
+                    .with_status(404)
+                    .create_async()
+                    .await;
+            }
+        }
+        for (entity, state) in [
+            ("sensor.solax_80_grid_import", "0"),
+            ("sensor.solax_80_battery_power_charge", "-4200"),
+            ("sensor.solax_80_pv_power_total", "3"),
+            ("select.solax_80_charger_use_mode", "Self Use Mode"),
+        ] {
+            mock_state(&mut server, entity, state).await;
+        }
+        heartbeats(
+            &mut server,
+            &[
+                ("sensor.solax_80_grid_voltage_l1", 5),
+                ("sensor.solax_81_grid_voltage_l1", 5),
+            ],
+        )
+        .await;
+        let client = Arc::new(HomeAssistantClient::new(server.url(), "test_token").unwrap());
+        let adapter = HomeAssistantInverterAdapter::new(
+            client,
+            Arc::new(crate::solax::SolaxUltraEntityMapper::new()),
+        )
+        .with_guard(guard(true))
+        .with_battery_soc_weights(HashMap::from([(
+            "solax_80".to_owned(),
+            BatterySocWeights {
+                own_kwh: 50.0,
+                extras: vec![("solax_81".to_owned(), 30.0)],
+            },
+        )]));
+
+        start_log_capture();
+        let state = adapter.read_state("solax_80").await.unwrap();
+        let logs = captured_logs();
+        // Lowest module per unit: (30 * 50 + 25 * 30) / 80
+        assert!(
+            (state.battery_soc - 28.125).abs() < 0.01,
+            "{}",
+            state.battery_soc
+        );
+        assert!(!state.battery_soc_uncertain);
+        assert!(
+            logs.contains("every module read: measured, not an estimate"),
+            "{logs}"
+        );
+        assert!(!logs.contains(": an estimate"), "{logs}");
+        assert!((adapter.battery_soc_last_good.lock()["solax_80"].0 - 28.125).abs() < 0.01);
+    }
+
+    /// A master on the module fallback: module 1 at 60 %, module 2 at `module2` (None: HA answers
+    /// 404 for it), modules 3 and 4 missing. Returns the server and module 2's mock.
+    async fn ultra_master_server(module2: Option<&str>) -> (mockito::ServerGuard, mockito::Mock) {
+        let (server, module2, _total) =
+            ultra_master_server_with_total(module2, "unavailable").await;
+        (server, module2)
+    }
+
+    /// Same as `ultra_master_server`, with the SOC total entity in the given state; its mock is
+    /// returned so a test can lose it later
+    async fn ultra_master_server_with_total(
+        module2: Option<&str>,
+        total: &str,
+    ) -> (mockito::ServerGuard, mockito::Mock, mockito::Mock) {
+        let mut server = Server::new_async().await;
+        let total_mock = server
+            .mock(
+                "GET",
+                "/api/states/sensor.solax_80_battery_total_capacity_charge",
+            )
+            .with_body(ha_body(
+                "sensor.solax_80_battery_total_capacity_charge",
+                total,
+                0,
+            ))
+            .create_async()
+            .await;
+        mock_entity(
+            &mut server,
+            "sensor.solax_80_battery_1_capacity_charge",
+            "60",
+            0,
+        )
+        .await;
+        let module2_mock = {
+            let mock = server.mock(
+                "GET",
+                "/api/states/sensor.solax_80_battery_2_capacity_charge",
+            );
+            match module2 {
+                Some(soc) => {
+                    mock.with_body(ha_body("sensor.solax_80_battery_2_capacity_charge", soc, 0))
+                }
+                None => mock.with_status(404),
+            }
+            .create_async()
+            .await
+        };
+        for module in [3, 4] {
+            server
+                .mock(
+                    "GET",
+                    format!("/api/states/sensor.solax_80_battery_{module}_capacity_charge")
+                        .as_str(),
+                )
+                .with_status(404)
+                .create_async()
+                .await;
+        }
+        for (entity, state) in [
+            ("sensor.solax_80_grid_import", "0"),
+            ("sensor.solax_80_battery_power_charge", "0"),
+            ("sensor.solax_80_pv_power_total", "0"),
+            ("select.solax_80_charger_use_mode", "Self Use Mode"),
+        ] {
+            mock_state(&mut server, entity, state).await;
+        }
+        heartbeats(&mut server, &[("sensor.solax_80_grid_voltage_l1", 5)]).await;
+        (server, module2_mock, total_mock)
+    }
+
+    fn ultra_adapter(url: String) -> HomeAssistantInverterAdapter {
+        let client = Arc::new(HomeAssistantClient::new(url, "test_token").unwrap());
+        HomeAssistantInverterAdapter::new(
+            client,
+            Arc::new(crate::solax::SolaxUltraEntityMapper::new()),
+        )
+        .with_guard(guard(true))
+    }
+
+    /// #740 review: modules far apart (60 and 100 %, the unit near 80 %) are still measured, but
+    /// the SOC is the lowest (floors) and the highest is its upper bound (the charge ceiling)
+    #[tokio::test]
+    async fn ultra_modules_far_apart_give_a_lower_and_an_upper_bound() {
+        let (server, _) = ultra_master_server(Some("100")).await;
+        let state = ultra_adapter(server.url())
+            .read_state("solax_80")
+            .await
+            .unwrap();
+        assert_eq!(state.battery_soc, 60.0);
+        assert_eq!(state.battery_soc_high, Some(100.0));
+        assert!(!state.battery_soc_uncertain);
+
+        // Modules alike: no bound beyond the SOC
+        let (server, _) = ultra_master_server(Some("60")).await;
+        let state = ultra_adapter(server.url())
+            .read_state("solax_80")
+            .await
+            .unwrap();
+        assert_eq!(state.battery_soc_high, None);
+    }
+
+    /// #740 review: a module that answered once and then gets 404 is unreadable, not missing: it
+    /// counts empty and the SOC is an estimate
+    #[tokio::test]
+    async fn ultra_known_module_gone_is_unreadable() {
+        let (mut server, module2) = ultra_master_server(Some("20")).await;
+        let adapter = ultra_adapter(server.url());
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert_eq!(state.battery_soc, 20.0);
+        assert!(!state.battery_soc_uncertain);
+
+        module2.remove_async().await;
+        server
+            .mock(
+                "GET",
+                "/api/states/sensor.solax_80_battery_2_capacity_charge",
+            )
+            .with_status(404)
+            .create_async()
+            .await;
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert_eq!(state.battery_soc, 0.0);
+        assert!(state.battery_soc_uncertain);
+    }
+
+    /// #740 review: the modules are listed while the SOC entity still reads, so a module that is
+    /// gone (404) after the entity is lost counts as unreadable, not as missing
+    #[tokio::test]
+    async fn ultra_modules_listed_while_the_total_reads() {
+        let (mut server, module2, total) = ultra_master_server_with_total(Some("85"), "72").await;
+        let adapter = ultra_adapter(server.url());
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert_eq!(state.battery_soc, 72.0);
+        assert!(!state.battery_soc_uncertain);
+
+        // HA restart: the total is lost and module 2 is not there yet
+        total.remove_async().await;
+        module2.remove_async().await;
+        server
+            .mock(
+                "GET",
+                "/api/states/sensor.solax_80_battery_2_capacity_charge",
+            )
+            .with_status(404)
+            .create_async()
+            .await;
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert_eq!(state.battery_soc, 0.0);
+        assert!(state.battery_soc_uncertain);
+    }
+
+    /// #740 review 4: modules are numbered without gaps, so module 1 gone (404) below a module 2
+    /// that reads is installed and unreadable, even on the first read after a restart
+    #[tokio::test]
+    async fn ultra_module_missing_below_a_present_one_is_unreadable() {
+        let mut server = Server::new_async().await;
+        for (entity, state) in [
+            (
+                "sensor.solax_80_battery_total_capacity_charge",
+                "unavailable",
+            ),
+            ("sensor.solax_80_battery_2_capacity_charge", "85"),
+        ] {
+            server
+                .mock("GET", format!("/api/states/{entity}").as_str())
+                .with_body(ha_body(entity, state, 0))
+                .create_async()
+                .await;
+        }
+        for module in [1, 3, 4] {
+            server
+                .mock(
+                    "GET",
+                    format!("/api/states/sensor.solax_80_battery_{module}_capacity_charge")
+                        .as_str(),
+                )
+                .with_status(404)
+                .create_async()
+                .await;
+        }
+        let adapter = ultra_adapter(server.url());
+        let modules = adapter.read_soc_modules("solax_80").await;
+        assert_eq!(modules, vec![None, Some(85.0)]);
+        let reading = adapter.read_soc("solax_80").await.unwrap();
+        assert_eq!(reading.soc, 0.0);
+        assert_eq!(reading.high, 85.0);
+        assert!(reading.uncertain);
+    }
+
+    /// #740 review: module values that do not change while the unit's battery moves
+    /// `SOC_MODULE_FROZEN_WH` are frozen: an estimate
+    #[tokio::test]
+    async fn ultra_frozen_modules_are_an_estimate() {
+        let (mut server, module2) = ultra_master_server(Some("60")).await;
+        // 10 kW charge; the module SOC stays 60 %
+        let charge = server
+            .mock("GET", "/api/states/sensor.solax_80_battery_power_charge")
+            .with_body_from_request(|_| state_body("sensor.solax_80_battery_power_charge", "10000"))
+            .create_async()
+            .await;
+        let adapter = ultra_adapter(server.url());
+        start_log_capture();
+        let state = adapter.read_state("solax_80").await.unwrap();
+        let charge_from = std::time::Instant::now();
+        assert!(!state.battery_soc_uncertain);
+        // 10 kW for 0.5 s is 1.4 Wh, over the test threshold of 1 Wh
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let state = adapter.read_state("solax_80").await.unwrap();
+        let charged_for = charge_from.elapsed();
+        assert!(state.battery_soc_uncertain);
+        let logs = captured_logs();
+        assert!(logs.contains("frozen, an estimate"), "{logs}");
+
+        // #740 review 5: a discharge brings the net back under the threshold; the same frozen
+        // values are still not trusted. Read in short steps until the adapter's own net is under
+        // it (each step moves about 0.14 Wh, so the net passes through the window).
+        charge.remove_async().await;
+        mock_state(
+            &mut server,
+            "sensor.solax_80_battery_power_charge",
+            "-10000",
+        )
+        .await;
+        let net_under_threshold = || {
+            adapter
+                .module_motion
+                .lock()
+                .get("solax_80")
+                .is_some_and(|m| m.moved_wh.abs() < SOC_MODULE_FROZEN_WH)
+        };
+        let give_up = std::time::Instant::now() + charged_for * 4;
+        while !net_under_threshold() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the net never came back under"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let state = adapter.read_state("solax_80").await.unwrap();
+            if net_under_threshold() {
+                assert!(state.battery_soc_uncertain);
+            }
+        }
+
+        // #740 review 6: a module that stops reading for a moment and comes back with the same
+        // value has not moved: still frozen
+        module2.remove_async().await;
+        let gap = server
+            .mock(
+                "GET",
+                "/api/states/sensor.solax_80_battery_2_capacity_charge",
+            )
+            .with_body(ha_body(
+                "sensor.solax_80_battery_2_capacity_charge",
+                "unavailable",
+                0,
+            ))
+            .create_async()
+            .await;
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert!(state.battery_soc_uncertain);
+        gap.remove_async().await;
+        server
+            .mock(
+                "GET",
+                "/api/states/sensor.solax_80_battery_2_capacity_charge",
+            )
+            .with_body(ha_body(
+                "sensor.solax_80_battery_2_capacity_charge",
+                "60",
+                0,
+            ))
+            .create_async()
+            .await;
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert_eq!(state.battery_soc, 60.0);
+        assert!(state.battery_soc_uncertain);
+    }
+
+    /// #740 review: a module HA answered 404 for is asked again after
+    /// `SOC_MODULE_MISSING_RECHECK`, so one that appears later counts
+    #[tokio::test]
+    async fn ultra_module_missing_at_start_is_asked_again() {
+        let (mut server, missing) = ultra_master_server(None).await;
+        let adapter = ultra_adapter(server.url());
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert_eq!(state.battery_soc, 60.0);
+        assert!(!state.battery_soc_uncertain);
+
+        // Module 2 appears at 20 %, far below module 1
+        missing.remove_async().await;
+        server
+            .mock(
+                "GET",
+                "/api/states/sensor.solax_80_battery_2_capacity_charge",
+            )
+            .with_body(ha_body(
+                "sensor.solax_80_battery_2_capacity_charge",
+                "20",
+                0,
+            ))
+            .create_async()
+            .await;
+        tokio::time::sleep(SOC_MODULE_MISSING_RECHECK + std::time::Duration::from_millis(100))
+            .await;
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert_eq!(state.battery_soc, 20.0);
+        assert_eq!(state.battery_soc_high, Some(60.0));
+    }
+
     /// A module read that stalls past `SOC_MODULE_DEADLINE` does not throw away the ones that
     /// answered: the master still has a SOC (the stalled module counted empty), the poll works
     #[tokio::test]
@@ -2979,7 +3601,7 @@ mod tests {
         assert!(state.battery_soc_uncertain);
         let logs = captured_logs();
         assert!(
-            logs.contains("lowest of 2 battery module SOC sensors (1 unreadable"),
+            logs.contains("using 2 battery module SOC sensors: lowest 0.0 %"),
             "{logs}"
         );
     }

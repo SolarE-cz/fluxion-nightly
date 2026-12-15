@@ -6,9 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Note:** When editing this changelog, reference the commit hash at the time of the previous edit to
-track what changes have been documented. Last edit: commit `fe8f5c1` (2026-12-11).
+track what changes have been documented. Last edit: commit `cdb36c8` (2026-12-15).
 
 ## [Unreleased]
+
+## [0.2.83] - 2026-12-15
+
+### Fixed
+
+- SolaX Ultra: when `battery_total_capacity_charge` is unavailable (after an HA restart) and
+  every battery module reads, the module SOC is a measured SOC again (#735). 0.2.82 took it for an
+  estimate, so every planned force charge became Self-Use and the battery discharged in the
+  cheapest hours. The SOC is the lowest module, with the highest as an upper bound; it is an
+  estimate only when a module does not read, when the modules stay unchanged while the battery
+  moved 2 kWh, or when the bounds straddle `max_battery_soc`.
+- Settings saved in the web UI are kept after a restart again (#731). The web API saved its own
+  config layout to `/data/config.json` (the whole layout before 0.2.72, its keys merged into the
+  file since then), but start-up reads the add-on layout, so the file failed to load
+  (`missing field fixed_buy_prices`) and every web UI change was lost at the next start. A web UI
+  save now writes only the keys it changed, mapped to the add-on layout. Start-up takes the add-on
+  options as the base and the stored values over them, logs the keys an older file lacks, and
+  migrates a file in the old or a mixed layout once, keeping the original as
+  `config.json.migrated-<time>`. A file that still cannot be used is kept as
+  `config.json.bad-<time>` and written afresh, with a WARN.
 
 ## [0.2.82] - 2026-12-11
 

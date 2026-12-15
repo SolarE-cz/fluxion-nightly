@@ -11,6 +11,7 @@
 // For commercial licensing, please contact: info@solare.cz
 
 use super::AppConfig;
+use super::web_shape;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -65,10 +66,12 @@ impl ConfigPersistence {
         Self::new("/data/config.json")
     }
 
-    /// Load configuration from persistent storage
+    /// Load configuration from persistent storage, strictly in the add-on shape (tests; start-up
+    /// uses [`Self::load_over`])
     ///
     /// # Errors
     /// Returns error if file cannot be read or parsed
+    #[cfg(test)]
     pub fn load(&self) -> Result<PersistedConfig> {
         let contents = fs::read_to_string(&self.config_path).context(format!(
             "Failed to read config from {}",
@@ -128,30 +131,204 @@ impl ConfigPersistence {
     pub fn exists(&self) -> bool {
         self.config_path.exists()
     }
+
+    /// The `config` object of the stored file, in whatever shape it was written
+    ///
+    /// # Errors
+    /// When the file cannot be read, is not JSON or has no `config` object
+    pub fn load_raw(&self) -> Result<serde_json::Value> {
+        let contents = fs::read_to_string(&self.config_path).context(format!(
+            "Failed to read config from {}",
+            self.config_path.display()
+        ))?;
+        let mut file: serde_json::Value =
+            serde_json::from_str(&contents).context("Failed to parse config JSON")?;
+        match file.get_mut("config").map(serde_json::Value::take) {
+            Some(config @ serde_json::Value::Object(_)) => Ok(config),
+            _ => anyhow::bail!("config JSON has no \"config\" object"),
+        }
+    }
+
+    /// The stored config (either shape, or a mix; keys it lacks taken from `base`), and whether
+    /// the file should be written again in the add-on shape. Logs what it migrated.
+    ///
+    /// # Errors
+    /// When the file cannot be used: not JSON, or a value of the wrong type
+    pub fn load_over(&self, base: &AppConfig) -> Result<(AppConfig, bool)> {
+        let stored = self.load_raw()?;
+        let base_json = serde_json::to_value(base)?;
+        let missing = web_shape::missing_keys(&base_json, &stored);
+        let (config, mapped) = web_shape::merge_over(base, &stored)
+            .context("Stored config has a value of the wrong type")?;
+        if !missing.is_empty() {
+            warn!(
+                "Web UI config {} lacks {} keys (written by an older version); taken from the add-on options: {}",
+                self.config_path.display(),
+                missing.len(),
+                missing.join(", ")
+            );
+        }
+        if !mapped.renamed.is_empty() || !mapped.not_stored.is_empty() {
+            warn!(
+                "Web UI config {} has keys of the web API shape; migrated: {}",
+                self.config_path.display(),
+                mapped
+                    .renamed
+                    .iter()
+                    .chain(&mapped.not_stored)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if !mapped.unknown.is_empty() {
+            warn!(
+                "Web UI config {} has unknown keys, ignored: {:?}",
+                self.config_path.display(),
+                mapped.unknown
+            );
+        }
+        let rewrite = !missing.is_empty()
+            || !mapped.renamed.is_empty()
+            || !mapped.not_stored.is_empty()
+            || !mapped.unknown.is_empty();
+        Ok((config, rewrite))
+    }
+
+    /// Keep the stored file as `<name>.<tag>-<timestamp>`: moved away when `keep` is false,
+    /// copied when it is true
+    ///
+    /// # Errors
+    /// When the file cannot be renamed or copied
+    pub fn back_up(&self, tag: &str, keep: bool) -> Result<PathBuf> {
+        let mut name = self.config_path.as_os_str().to_owned();
+        name.push(format!(".{tag}-{}", Utc::now().format("%Y%m%dT%H%M%SZ")));
+        let mut backup = PathBuf::from(&name);
+        // Never over an earlier backup of the same second
+        for n in 1..100 {
+            if !backup.exists() {
+                break;
+            }
+            let mut numbered = name.clone();
+            numbered.push(format!("-{n}"));
+            backup = PathBuf::from(numbered);
+        }
+        if keep {
+            fs::copy(&self.config_path, &backup)?;
+        } else {
+            fs::rename(&self.config_path, &backup)?;
+        }
+        Ok(backup)
+    }
+}
+
+/// Stored keys a web change never sets
+const WEB_NEVER_WRITES: &[&[&str]] = &[
+    &["system", "ha_base_url"],
+    &["system", "ha_token"],
+    &["server_heartbeat"],
+];
+
+/// Saves web UI changes to `/data/config.json` in the add-on shape that start-up reads (#731)
+pub struct WebConfigStore {
+    persistence: ConfigPersistence,
+    /// The config of this run: the base when the stored file cannot be used
+    running: AppConfig,
+}
+
+impl WebConfigStore {
+    #[must_use]
+    pub fn new(persistence: ConfigPersistence, running: AppConfig) -> Self {
+        Self {
+            persistence,
+            running,
+        }
+    }
+
+    /// Map `changes` (web API shape) onto the stored config and save it in the add-on shape
+    ///
+    /// # Errors
+    /// When the result is not a valid config or cannot be written
+    pub fn save(&self, changes: &serde_json::Value) -> Result<Vec<String>> {
+        let stored = if self.persistence.exists() {
+            match self.persistence.load_over(&self.running) {
+                Ok((stored, _)) => stored,
+                Err(e) => {
+                    // Never written over in another shape: kept aside, then saved afresh
+                    let backup = self.persistence.back_up("bad", false)?;
+                    warn!(
+                        "Web UI config unusable ({e:#}); kept as {} and saved afresh from the running config",
+                        backup.display()
+                    );
+                    self.running.clone()
+                }
+            }
+        } else {
+            self.running.clone()
+        };
+        // The web API never writes connection settings or credentials (findings 34, 37); its
+        // filter drops them already, and they are taken out here once more
+        let mut changes = changes.clone();
+        let mut refused = Vec::new();
+        for path in WEB_NEVER_WRITES {
+            let (last, parent) = path.split_last().unwrap_or((&"", &[]));
+            if let Some(fields) = parent
+                .iter()
+                .try_fold(&mut changes, |v, key| v.get_mut(key))
+                .and_then(serde_json::Value::as_object_mut)
+                && fields.remove(*last).is_some()
+            {
+                refused.push(path.join("."));
+            }
+        }
+        let mut app = serde_json::to_value(&stored)?;
+        let mapped = web_shape::apply(&mut app, &changes);
+        let config: AppConfig =
+            serde_json::from_value(app).context("Web change does not fit the stored config")?;
+        self.persistence.save(&config, "web_ui")?;
+        Ok(refused
+            .into_iter()
+            .chain(mapped.unknown)
+            .chain(mapped.not_stored)
+            .collect())
+    }
+}
+
+impl fluxion_web::ConfigStore for WebConfigStore {
+    fn save_changes(&self, changes: &serde_json::Value) -> Result<Vec<String>, String> {
+        self.save(changes).map_err(|e| format!("{e:#}"))
+    }
 }
 
 /// Load configuration with fallback logic
 ///
-/// 1. Try /data/config.json (web UI config)
-/// 2. Try /data/options.json (HA addon options)
-/// 3. Try config.toml (development)
-/// 4. Try config.json (development)
-/// 5. Fall back to defaults with env overrides
+/// 1. The add-on options (`/data/options.json`; `config.toml`, `config.json` or defaults in
+///    development) are the base
+/// 2. The web UI config (`/data/config.json`) over them; keys it lacks keep the base value. A file
+///    of the web API shape (or a mix) is migrated; one that cannot be used is kept aside as
+///    `config.json.bad-<ts>` and written afresh (#731)
 ///
 /// # Errors
 /// Returns error if configuration is invalid
 pub fn load_config_with_fallback() -> Result<AppConfig> {
     let persistence = ConfigPersistence::default_production();
+    let base = AppConfig::load();
 
-    // Try web UI persistent config first
-    if persistence.exists()
-        && let Some(config) = load_persisted(&persistence, Path::new(HA_OPTIONS_PATH))
-    {
-        return config;
+    if persistence.exists() {
+        let merge_base = match &base {
+            Ok(base) => base.clone(),
+            Err(e) => {
+                warn!("Add-on options unusable ({e:#}); the web UI config goes over the defaults");
+                AppConfig::default()
+            }
+        };
+        if let Some(config) = load_persisted(&persistence, Path::new(HA_OPTIONS_PATH), &merge_base)
+        {
+            return config;
+        }
     }
 
-    // Fall back to original loading logic
-    let config = AppConfig::load()?;
+    let config = base?;
 
     // Save to persistent storage for future web UI edits
     if !persistence.exists() {
@@ -164,50 +341,79 @@ pub fn load_config_with_fallback() -> Result<AppConfig> {
     Ok(config)
 }
 
-/// The web UI config of `persistence` with the add-on options of `options_path` over it (`None`
-/// when it does not load). A changed `battery_extras_dropped` is saved back, alone: a restart
+/// The web UI config of `persistence` over `base`, with the add-on options of `options_path` over
+/// it (`None` when it cannot be used: it is then moved aside as `config.json.bad-<ts>`). A
+/// migrated file is written again in the add-on shape (the original is kept as
+/// `config.json.migrated-<ts>`). A changed `battery_extras_dropped` is saved back too: a restart
 /// without the add-on options then still treats that inverter's SOC as an estimate.
 fn load_persisted(
     persistence: &ConfigPersistence,
     options_path: &Path,
+    base: &AppConfig,
 ) -> Option<Result<AppConfig>> {
-    let persisted = match persistence.load() {
-        Ok(persisted) => persisted,
+    let loaded = persistence.load_over(base).and_then(|(stored, rewrite)| {
+        let config = with_addon_options(stored.clone(), options_path)?;
+        Ok((stored, rewrite, config))
+    });
+    let (mut saved, rewrite, config) = match loaded {
+        Ok(loaded) => loaded,
         Err(e) => {
-            warn!("Failed to load web UI config, trying HA options: {e:#}");
+            match persistence.back_up("bad", false) {
+                Ok(backup) => warn!(
+                    "Web UI config unusable ({e:#}); kept as {}, starting from the add-on options and saving afresh",
+                    backup.display()
+                ),
+                Err(backup_error) => warn!(
+                    "Web UI config unusable ({e:#}) and not moved aside ({backup_error}); starting from the add-on options"
+                ),
+            }
             return None;
         }
     };
     info!("✅ Loaded configuration from web UI persistent storage");
-    let mut saved = persisted.config.clone();
-    let config = with_addon_options(persisted.config, options_path);
-    if let Ok(config) = &config {
-        let mut changed = false;
-        for inverter in &mut saved.inverters {
-            // Also while the pair's valid settings exist only in the add-on options: the saved
-            // config alone (a start without them) does not stand for the pair
-            let dropped = config
-                .inverters
-                .iter()
-                .rev()
-                .find(|c| c.id.trim() == inverter.id.trim())
-                .is_some_and(|c| {
-                    c.battery_extras_dropped
-                        || (!c.battery_extra_prefixes.is_empty()
-                            && (c.battery_extra_prefixes != inverter.battery_extra_prefixes
-                                || c.battery_extra_capacities_kwh
-                                    != inverter.battery_extra_capacities_kwh))
-                });
-            if inverter.battery_extras_dropped != dropped {
-                inverter.battery_extras_dropped = dropped;
-                changed = true;
-            }
-        }
-        if changed && let Err(e) = persistence.save(&saved, "battery_extras_dropped") {
-            warn!("Failed to save the dropped parallel-unit settings flag: {e}");
+    let mut changed = false;
+    for inverter in &mut saved.inverters {
+        // Also while the pair's valid settings exist only in the add-on options: the saved
+        // config alone (a start without them) does not stand for the pair
+        let dropped = config
+            .inverters
+            .iter()
+            .rev()
+            .find(|c| c.id.trim() == inverter.id.trim())
+            .is_some_and(|c| {
+                c.battery_extras_dropped
+                    || (!c.battery_extra_prefixes.is_empty()
+                        && (c.battery_extra_prefixes != inverter.battery_extra_prefixes
+                            || c.battery_extra_capacities_kwh
+                                != inverter.battery_extra_capacities_kwh))
+            });
+        if inverter.battery_extras_dropped != dropped {
+            inverter.battery_extras_dropped = dropped;
+            changed = true;
         }
     }
-    Some(config)
+    if rewrite {
+        match persistence.back_up("migrated", true) {
+            Ok(backup) => info!(
+                "💾 Web UI config migrated to the current layout (original kept as {})",
+                backup.display()
+            ),
+            Err(e) => warn!("Web UI config original not kept before the migration: {e}"),
+        }
+    }
+    if (changed || rewrite)
+        && let Err(e) = persistence.save(
+            &saved,
+            if rewrite {
+                "migration"
+            } else {
+                "battery_extras_dropped"
+            },
+        )
+    {
+        warn!("Failed to save the web UI config: {e}");
+    }
+    Some(Ok(config))
 }
 
 /// A web-UI-saved configuration with the add-on-only options of `options_path` laid over it.
@@ -819,10 +1025,14 @@ mod tests {
         )
         .unwrap();
 
-        let first = load_persisted(&persistence, &options).unwrap().unwrap();
+        let first = load_persisted(&persistence, &options, &AppConfig::default())
+            .unwrap()
+            .unwrap();
         assert!(first.inverters[0].battery_extras_dropped);
         let missing = dir.path().join("no-options.json");
-        let second = load_persisted(&persistence, &missing).unwrap().unwrap();
+        let second = load_persisted(&persistence, &missing, &AppConfig::default())
+            .unwrap()
+            .unwrap();
         assert!(second.inverters[0].battery_extras_dropped);
 
         // Corrected in the add-on options: the pair runs on them, but the saved config alone still
@@ -838,9 +1048,13 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let fixed = load_persisted(&persistence, &options).unwrap().unwrap();
+        let fixed = load_persisted(&persistence, &options, &AppConfig::default())
+            .unwrap()
+            .unwrap();
         assert!(!fixed.inverters[0].battery_extras_dropped);
-        let third = load_persisted(&persistence, &missing).unwrap().unwrap();
+        let third = load_persisted(&persistence, &missing, &AppConfig::default())
+            .unwrap()
+            .unwrap();
         assert!(third.inverters[0].battery_extras_dropped);
     }
 
@@ -867,7 +1081,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let corrected = load_persisted(&persistence, &options).unwrap().unwrap();
+        let corrected = load_persisted(&persistence, &options, &AppConfig::default())
+            .unwrap()
+            .unwrap();
         assert!(!corrected.inverters[0].battery_extras_dropped);
         assert_eq!(
             corrected.inverters[0].battery_extra_capacities_kwh,
@@ -875,7 +1091,9 @@ mod tests {
         );
 
         let missing = dir.path().join("no-options.json");
-        let without = load_persisted(&persistence, &missing).unwrap().unwrap();
+        let without = load_persisted(&persistence, &missing, &AppConfig::default())
+            .unwrap()
+            .unwrap();
         assert!(without.inverters[0].battery_extras_dropped);
     }
 
@@ -1029,5 +1247,379 @@ mod tests {
         );
         assert!(changed.is_empty());
         assert_eq!(serde_json::to_value(&config).unwrap(), before);
+    }
+
+    // ---- #731: web UI config shapes, migration and the web save round trip ----
+
+    /// The add-on options of the #731 tests: values that differ from the code defaults
+    fn options_base() -> AppConfig {
+        let mut base = AppConfig::default();
+        base.pricing.fixed_buy_prices = vec![3.3; 24];
+        base.pricing.fixed_sell_prices = vec![1.1; 24];
+        base.pricing.spot_buy_fee = 0.7;
+        base.control.min_battery_soc = 25.0;
+        base
+    }
+
+    /// Write `config` as the stored file's `config` object
+    fn write_stored(persistence: &ConfigPersistence, config: &serde_json::Value) {
+        fs::write(
+            &persistence.config_path,
+            serde_json::json!({"config": config, "metadata": {"last_modified": "2026-01-01T00:00:00Z", "modified_by": "web_ui", "version": "1.0.0"}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// The stored file parses strictly in the add-on shape (what 0.2.82 start-up required)
+    fn strict(persistence: &ConfigPersistence) -> Result<PersistedConfig> {
+        Ok(serde_json::from_str(&fs::read_to_string(
+            &persistence.config_path,
+        )?)?)
+    }
+
+    /// Files next to the stored config whose name starts with `config.json.<tag>`
+    fn backups(dir: &TempDir, tag: &str) -> usize {
+        fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("config.json.{tag}"))
+            })
+            .count()
+    }
+
+    /// The ECS shape of `config`, as the web API holds and (before 0.2.72) saved it
+    fn ecs(config: &AppConfig) -> serde_json::Value {
+        serde_json::to_value(fluxion_core::SystemConfig::from(config.clone())).unwrap()
+    }
+
+    /// An older add-on-shape file lacking keys: the missing keys come from the add-on options (not
+    /// the code defaults), the stored ones are kept, and the file is written again complete
+    #[test]
+    fn older_stored_file_takes_missing_keys_from_the_addon_options() {
+        let (persistence, dir) = create_test_persistence();
+        let mut stored = AppConfig::default();
+        stored.control.max_battery_soc = 88.0;
+        stored.pricing.spot_sell_fee = 0.3;
+        let mut old = serde_json::to_value(&stored).unwrap();
+        let pricing = old["pricing"].as_object_mut().unwrap();
+        pricing.remove("fixed_buy_prices");
+        pricing.remove("spot_buy_fee");
+        old["control"]
+            .as_object_mut()
+            .unwrap()
+            .remove("min_battery_soc");
+        write_stored(&persistence, &old);
+        let err = strict(&persistence).unwrap_err();
+        assert!(format!("{err:#}").contains("missing field"), "{err:#}");
+
+        let missing = dir.path().join("no-options.json");
+        let mut loaded = None;
+        let logs = crate::config::tests::captured_logs(|| {
+            loaded = load_persisted(&persistence, &missing, &options_base());
+        });
+        let config = loaded.unwrap().unwrap();
+        assert_eq!(config.pricing.fixed_buy_prices, vec![3.3; 24]);
+        assert!((config.pricing.spot_buy_fee - 0.7).abs() < 1e-6);
+        assert!((config.control.min_battery_soc - 25.0).abs() < 1e-6);
+        assert!((config.control.max_battery_soc - 88.0).abs() < 1e-6);
+        assert!((config.pricing.spot_sell_fee - 0.3).abs() < 1e-6);
+        assert!(logs.contains("pricing.fixed_buy_prices"), "{logs}");
+        assert!(logs.contains("control.min_battery_soc"), "{logs}");
+        assert!(!logs.contains("Failed to load web UI config"), "{logs}");
+
+        // Written again in the add-on shape, the original kept; the next start is clean
+        let rewritten = strict(&persistence).unwrap().config;
+        assert_eq!(rewritten.pricing.fixed_buy_prices, vec![3.3; 24]);
+        assert_eq!(backups(&dir, "migrated"), 1);
+        let again = load_persisted(&persistence, &missing, &options_base())
+            .unwrap()
+            .unwrap();
+        assert!((again.control.max_battery_soc - 88.0).abs() < 1e-6);
+        assert_eq!(
+            backups(&dir, "migrated"),
+            1,
+            "a clean file was migrated again"
+        );
+    }
+
+    /// The owner's file (#731): a web save before 0.2.72 wrote the whole ECS shape, and 0.2.72+
+    /// saves merged into it. 0.2.82 refused it (`missing field fixed_buy_prices`); now it migrates
+    /// with every value it holds.
+    #[test]
+    fn web_api_shaped_file_migrates_without_losing_values() {
+        let (persistence, dir) = create_test_persistence();
+        // One independent inverter, as on the owner's site: the error 0.2.82 logged
+        write_stored(&persistence, &ecs(&AppConfig::default()));
+        let err = strict(&persistence).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("missing field `fixed_buy_prices`"),
+            "{err:#}"
+        );
+
+        let mut site = AppConfig::default();
+        site.inverters[0].topology = "master".to_owned();
+        site.inverters[0].slaves = Some(vec!["slave_inv".to_owned()]);
+        let mut slave = site.inverters[0].clone();
+        slave.id = "slave_inv".to_owned();
+        slave.entity_prefix = "solax_2".to_owned();
+        slave.topology = "slave".to_owned();
+        slave.slaves = None;
+        slave.master = Some(site.inverters[0].id.clone());
+        site.inverters.push(slave);
+        site.pricing.fixed_buy_prices = vec![4.2; 24];
+        // The web UI form: fees, evening target and SOC limits edited, saved as the ECS shape
+        let mut saved = ecs(&site);
+        saved["pricing"]["spot_buy_fee_czk"] = serde_json::json!(0.95);
+        saved["pricing"]["spot_sell_fee_czk"] = serde_json::json!(0.15);
+        saved["control"]["evening_target_soc"] = serde_json::json!(77.0);
+        saved["control"]["min_battery_soc"] = serde_json::json!(33.0);
+        saved["system"]["debug_mode"] = serde_json::json!(false);
+        write_stored(&persistence, &saved);
+        assert!(strict(&persistence).is_err());
+
+        let missing = dir.path().join("no-options.json");
+        let config = load_persisted(&persistence, &missing, &options_base())
+            .unwrap()
+            .unwrap();
+        assert!((config.pricing.spot_buy_fee - 0.95).abs() < 1e-6);
+        assert!((config.pricing.spot_sell_fee - 0.15).abs() < 1e-6);
+        assert!((config.strategies.winter_adaptive.daily_charging_target_soc - 77.0).abs() < 1e-6);
+        assert!((config.control.min_battery_soc - 33.0).abs() < 1e-6);
+        assert!(!config.system.debug_mode);
+        assert_eq!(config.pricing.fixed_buy_prices, vec![4.2; 24]);
+        assert_eq!(config.inverters.len(), 2);
+        assert_eq!(config.inverters[0].topology, "master");
+        assert_eq!(
+            config.inverters[0].slaves,
+            Some(vec!["slave_inv".to_owned()])
+        );
+        assert_eq!(config.inverters[1].topology, "slave");
+        assert_eq!(
+            config.inverters[1].master.as_deref(),
+            Some(site.inverters[0].id.as_str())
+        );
+        assert_eq!(config.inverters[1].entity_prefix, "solax_2");
+        // The running ECS config is what the web UI showed
+        let shown = ecs(&config);
+        let shown_f64 = |section: &str, key: &str| shown[section][key].as_f64().unwrap();
+        assert!((shown_f64("pricing", "spot_buy_fee_czk") - 0.95).abs() < 1e-6);
+        assert!((shown_f64("control", "evening_target_soc") - 77.0).abs() < 1e-6);
+        assert_eq!(shown["inverters"], saved["inverters"]);
+        assert!(
+            strict(&persistence).is_ok(),
+            "not written in the add-on shape"
+        );
+        assert_eq!(backups(&dir, "migrated"), 1);
+    }
+
+    /// A mixed file: the add-on shape with the whole ECS config merged in by a 0.2.72+ web save.
+    /// The ECS keys came from the later save, so they win.
+    #[test]
+    fn mixed_shape_file_takes_the_web_values() {
+        let (persistence, dir) = create_test_persistence();
+        let site = AppConfig::default();
+        let mut mixed = serde_json::to_value(&site).unwrap();
+        let mut web = ecs(&site);
+        web["pricing"]["spot_buy_fee_czk"] = serde_json::json!(1.25);
+        web["control"]["max_battery_soc"] = serde_json::json!(91.0);
+        fluxion_merge(&mut mixed, web);
+        write_stored(&persistence, &mixed);
+        assert!(
+            strict(&persistence).is_err(),
+            "0.2.82 accepted the mixed file"
+        );
+
+        let missing = dir.path().join("no-options.json");
+        let mut loaded = None;
+        let logs = crate::config::tests::captured_logs(|| {
+            loaded = load_persisted(&persistence, &missing, &options_base());
+        });
+        let config = loaded.unwrap().unwrap();
+        assert!((config.pricing.spot_buy_fee - 1.25).abs() < 1e-6);
+        assert!((config.control.max_battery_soc - 91.0).abs() < 1e-6);
+        assert!(logs.contains("pricing.spot_buy_fee_czk"), "{logs}");
+        assert!(strict(&persistence).is_ok());
+        assert_eq!(backups(&dir, "migrated"), 1);
+    }
+
+    /// `merge_json` of the web API (objects merged, everything else replaced)
+    fn fluxion_merge(target: &mut serde_json::Value, source: serde_json::Value) {
+        match (target, source) {
+            (serde_json::Value::Object(t), serde_json::Value::Object(s)) => {
+                for (k, v) in s {
+                    fluxion_merge(t.entry(k).or_insert(serde_json::Value::Null), v);
+                }
+            }
+            (t, s) => *t = s,
+        }
+    }
+
+    /// A file that cannot be used (a value of the wrong type) is moved aside, and start-up goes on
+    /// from the add-on options
+    #[test]
+    fn unusable_file_is_kept_aside() {
+        let (persistence, dir) = create_test_persistence();
+        let mut bad = serde_json::to_value(AppConfig::default()).unwrap();
+        bad["control"]["min_battery_soc"] = serde_json::json!("ten");
+        write_stored(&persistence, &bad);
+        let missing = dir.path().join("no-options.json");
+        let mut loaded = None;
+        let logs = crate::config::tests::captured_logs(|| {
+            loaded = Some(load_persisted(&persistence, &missing, &options_base()));
+        });
+        assert!(loaded.unwrap().is_none());
+        assert!(!persistence.exists());
+        assert_eq!(backups(&dir, "bad"), 1);
+        assert!(logs.contains("Web UI config unusable"), "{logs}");
+
+        fs::write(&persistence.config_path, "not json").unwrap();
+        assert!(load_persisted(&persistence, &missing, &options_base()).is_none());
+        assert_eq!(backups(&dir, "bad"), 2);
+    }
+
+    /// The web UI save path (#731): a change in the ECS shape is saved in the add-on shape, and
+    /// after a restart it is in effect; keys the stored file has are kept
+    #[test]
+    fn web_save_then_restart_keeps_the_change() {
+        let (persistence, dir) = create_test_persistence();
+        let mut site = options_base();
+        site.control.battery_capacity_kwh = 42.0;
+        persistence.save(&site, "initial").unwrap();
+        let store = WebConfigStore::new(
+            ConfigPersistence::new(persistence.config_path.clone()),
+            site.clone(),
+        );
+        let unsaved = store
+            .save(&serde_json::json!({
+                "pricing": {"spot_buy_fee_czk": 0.95, "fixed_buy_price_czk": 6.5},
+                "control": {"evening_target_soc": 80.0, "min_battery_soc": 35.0,
+                            "grid_export_fee_czk_per_kwh": 0.7},
+                "system": {"display_timezone": "Europe/Prague"}
+            }))
+            .unwrap();
+        assert_eq!(
+            unsaved,
+            vec!["control.grid_export_fee_czk_per_kwh".to_owned()]
+        );
+        let file = strict(&persistence).expect("saved in the add-on shape");
+        assert_eq!(file.metadata.modified_by, "web_ui");
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&persistence.config_path).unwrap()).unwrap();
+        assert!(raw["config"]["pricing"].get("spot_buy_fee_czk").is_none());
+
+        // Restart
+        let options = dir.path().join("options.json");
+        fs::write(&options, "{}").unwrap();
+        let mut loaded = None;
+        let logs = crate::config::tests::captured_logs(|| {
+            loaded = load_persisted(&persistence, &options, &AppConfig::default());
+        });
+        let config = loaded.unwrap().unwrap();
+        assert!(!logs.contains("WARN"), "{logs}");
+        assert!((config.pricing.spot_buy_fee - 0.95).abs() < 1e-6);
+        assert_eq!(config.pricing.fixed_buy_prices, vec![6.5; 24]);
+        assert!((config.strategies.winter_adaptive.daily_charging_target_soc - 80.0).abs() < 1e-6);
+        assert!((config.control.min_battery_soc - 35.0).abs() < 1e-6);
+        assert!((config.control.battery_capacity_kwh - 42.0).abs() < 1e-6);
+        assert_eq!(
+            config.system.display_timezone.as_deref(),
+            Some("Europe/Prague")
+        );
+        assert_eq!(backups(&dir, ""), 0, "a clean file was backed up");
+
+        // A second save keeps the first one's values
+        store
+            .save(&serde_json::json!({"control": {"max_battery_soc": 95.0}}))
+            .unwrap();
+        let config = load_persisted(&persistence, &options, &AppConfig::default())
+            .unwrap()
+            .unwrap();
+        assert!((config.control.max_battery_soc - 95.0).abs() < 1e-6);
+        assert!((config.pricing.spot_buy_fee - 0.95).abs() < 1e-6);
+    }
+
+    /// A web save over a file in the old ECS shape migrates it first, and one over a file that
+    /// cannot be used keeps that file aside instead of writing over it
+    #[test]
+    fn web_save_never_writes_over_a_file_in_another_shape() {
+        let (persistence, dir) = create_test_persistence();
+        let mut site = options_base();
+        site.control.max_battery_soc = 87.0;
+        write_stored(&persistence, &ecs(&site));
+        let store = WebConfigStore::new(
+            ConfigPersistence::new(persistence.config_path.clone()),
+            AppConfig::default(),
+        );
+        store
+            .save(&serde_json::json!({"control": {"min_battery_soc": 40.0}}))
+            .unwrap();
+        let saved = strict(&persistence).unwrap().config;
+        assert!((saved.control.min_battery_soc - 40.0).abs() < 1e-6);
+        assert!(
+            (saved.control.max_battery_soc - 87.0).abs() < 1e-6,
+            "stored value lost"
+        );
+
+        let mut bad = serde_json::to_value(AppConfig::default()).unwrap();
+        bad["control"]["min_battery_soc"] = serde_json::json!("ten");
+        write_stored(&persistence, &bad);
+        store
+            .save(&serde_json::json!({"control": {"min_battery_soc": 41.0}}))
+            .unwrap();
+        assert_eq!(backups(&dir, "bad"), 1);
+        let saved = strict(&persistence).unwrap().config;
+        assert!((saved.control.min_battery_soc - 41.0).abs() < 1e-6);
+    }
+
+    /// The ECS keys without a place in the add-on shape are reported, never stored
+    #[test]
+    fn unmapped_web_keys_are_reported() {
+        let mut app = serde_json::to_value(AppConfig::default()).unwrap();
+        let before = app.clone();
+        let mapped = web_shape::apply(
+            &mut app,
+            &serde_json::json!({
+                "control": {"vpp_direct_path": "direct VPP", "evening_peak_start_hour": 18,
+                            "grid_export_fee_czk_per_kwh": 0.5},
+                "system": {"timezone": "Europe/Prague"},
+                "bogus": {"x": 1}
+            }),
+        );
+        assert_eq!(app, before);
+        assert_eq!(mapped.unknown, vec!["bogus".to_owned()]);
+
+        // The web save path never writes connection settings, whatever reaches it
+        let (persistence, _dir) = create_test_persistence();
+        let mut site = options_base();
+        site.system.ha_token = Some("orig-token".to_owned());
+        persistence.save(&site, "initial").unwrap();
+        let store = WebConfigStore::new(
+            ConfigPersistence::new(persistence.config_path.clone()),
+            site,
+        );
+        let unsaved = store
+            .save(&serde_json::json!({
+                "system": {"ha_token": "evil", "ha_base_url": "http://evil", "debug_mode": false},
+                "server_heartbeat": {"enabled": true}
+            }))
+            .unwrap();
+        assert_eq!(unsaved.len(), 3, "{unsaved:?}");
+        let saved = strict(&persistence).unwrap().config;
+        assert_eq!(saved.system.ha_token.as_deref(), Some("orig-token"));
+        assert_eq!(saved.system.ha_base_url, None);
+        assert!(!saved.server_heartbeat.enabled);
+        assert!(!saved.system.debug_mode);
+        assert_eq!(
+            mapped.not_stored,
+            vec![
+                "control.grid_export_fee_czk_per_kwh".to_owned(),
+                "control.evening_peak_start_hour".to_owned(),
+            ]
+        );
     }
 }

@@ -717,6 +717,14 @@ fn initialize_and_run() -> Result<()> {
         warn!("Failed to serialize config to JSON: {e}");
         serde_json::json!({})
     });
+    // Web UI changes are saved in the add-on shape that start-up reads (#731)
+    let web_config = fluxion_web::WebConfig {
+        config: config_json,
+        store: Some(std::sync::Arc::new(config::WebConfigStore::new(
+            config::ConfigPersistence::default_production(),
+            config.clone(),
+        )) as std::sync::Arc<dyn fluxion_web::ConfigStore>),
+    };
     let config_sender_for_web = config_update_sender.clone();
     // Backtest on this site's own HA history (read-only GETs on the web runtime, brief H28)
     let pv_correction_site = fluxion_core::pv_correction::PvCorrectionSiteResource(
@@ -738,7 +746,7 @@ fn initialize_and_run() -> Result<()> {
             query_sender,
             i18n_for_server,
             8099,
-            config_json,
+            web_config,
             Some(config_sender_for_web),
             Some(backtest_state),   // Backtest on HA history
             Some(plugin_api_state), // Plugin API with shared PluginManager

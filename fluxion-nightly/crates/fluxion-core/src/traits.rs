@@ -89,6 +89,12 @@ pub struct GenericInverterState {
     /// executor keeps commanding the inverter but never sends forced discharge on it.
     pub battery_soc_uncertain: bool,
 
+    /// Upper bound of the SOC when `battery_soc` is a lower bound: on a battery module fallback
+    /// the highest module (capacity-weighted for a pair), where `battery_soc` is the lowest. The
+    /// charge ceiling (`max_battery_soc`) is checked against it, floors against `battery_soc`.
+    /// None when the SOC is exact.
+    pub battery_soc_high: Option<f32>,
+
     /// When the source last had new data (the newest heartbeat `last_updated`), if known. The
     /// state reader takes it as the read time, so a frozen source counts as stale from when it
     /// froze, not from its last successful read (PR #647 R5-2).

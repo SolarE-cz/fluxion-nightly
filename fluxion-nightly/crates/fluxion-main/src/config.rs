@@ -12,8 +12,9 @@
 
 mod persistence;
 mod validation;
+mod web_shape;
 
-pub use persistence::load_config_with_fallback;
+pub use persistence::{ConfigPersistence, WebConfigStore, load_config_with_fallback};
 pub use validation::ValidationResult;
 
 use anyhow::{Context, Result};
