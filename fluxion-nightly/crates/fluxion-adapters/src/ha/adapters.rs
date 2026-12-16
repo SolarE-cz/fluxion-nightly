@@ -81,6 +81,8 @@ pub struct HomeAssistantInverterAdapter {
     vpp_direct: bool,
     /// Last direct VPP block written per control prefix (dropped on any write error)
     vpp_written: Mutex<HashMap<String, VppWritten>>,
+    /// Direct VPP entities per inverter, resolved by key (shared with the startup check)
+    vpp_entities: Arc<crate::ha::vpp::VppEntityCache>,
 }
 
 /// Liveness of an entity prefix from its heartbeat entities
@@ -212,6 +214,8 @@ struct VppWritten {
     /// When the select was last written (the block is selected at least every
     /// `VPP_SELECT_REFRESH`, so a mode that lapsed behind FluxION's back is started again)
     selected_at: Option<Instant>,
+    /// Entity layout the values were written in (another layout: written afresh)
+    layout: Option<crate::ha::vpp::Layout>,
 }
 
 /// Longest time between two select writes while parameters keep changing (below the core's
@@ -223,15 +227,18 @@ const VPP_READBACK_LAG: Duration = Duration::from_secs(30);
 
 impl VppWritten {
     /// The read-back shows another mode than the one selected (lapsed, rebooted, or changed by
-    /// hand): forget the cached mode so the next write sends the select.
-    fn note_readback(&mut self, read_mode: u8, now: Instant) {
+    /// hand): forget the cached mode so the next write sends the select. True when it did (the
+    /// select may have gone to an orphaned entity, so the entities are resolved again too).
+    fn note_readback(&mut self, read_mode: u8, now: Instant) -> bool {
         if self.mode.is_some_and(|mode| mode != read_mode)
             && self
                 .selected_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= VPP_READBACK_LAG)
         {
             self.mode = None;
+            return true;
         }
+        false
     }
 }
 
@@ -320,6 +327,7 @@ struct PvExtras {
 impl HomeAssistantInverterAdapter {
     /// Create a new HA inverter adapter
     pub fn new(client: Arc<HomeAssistantClient>, mapper: Arc<dyn VendorEntityMapper>) -> Self {
+        let vpp_entities = Arc::new(crate::ha::vpp::VppEntityCache::for_client(&client));
         Self {
             client,
             mapper,
@@ -343,7 +351,15 @@ impl HomeAssistantInverterAdapter {
             standby_units: Mutex::new(std::collections::HashSet::new()),
             vpp_direct: false,
             vpp_written: Mutex::new(HashMap::new()),
+            vpp_entities,
         }
+    }
+
+    /// Share the direct VPP entity resolution with the startup check (one registry read)
+    #[must_use]
+    pub fn with_vpp_entities(mut self, cache: Arc<crate::ha::vpp::VppEntityCache>) -> Self {
+        self.vpp_entities = cache;
+        self
     }
 
     /// Direct VPP mode control (`control.vpp_direct_enabled`, preconditions met): `read_state`
@@ -354,18 +370,22 @@ impl HomeAssistantInverterAdapter {
         self
     }
 
-    /// Write one direct VPP command (`number.<control prefix>_remotecontrol_<key>_direct`, then
-    /// `select.<control prefix>_modbus_power_control_direct`), see [`vpp_write_plan`]. A
-    /// parameter the integration rejects as unknown (a VPP mode started outside FluxION, or
-    /// before the integration stored its parameters) is retried once: mode 0, all parameters,
-    /// then the select. Any other error is returned (the core re-sends after its write gap).
+    /// Write one direct VPP command: the changed parameters, then the mode select (see
+    /// [`vpp_write_plan`]), on the entities resolved for this inverter and its entity layout
+    /// ([`crate::ha::vpp::VppEntities`]). A parameter the integration rejects as unknown (a VPP
+    /// mode started outside FluxION, or before the integration stored its parameters) is
+    /// retried once: mode 0, all parameters, then the select. Any other error is returned (the
+    /// core re-sends after its write gap) and drops the resolved entities.
     async fn write_vpp(
         &self,
         inverter_id: &str,
         control_prefix: &str,
         command: VppCommand,
     ) -> Result<()> {
-        match self.write_vpp_once(control_prefix, command).await {
+        let result = match self
+            .write_vpp_once(inverter_id, control_prefix, command)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(VppWriteError::Other(e)) => Err(e),
             Err(VppWriteError::UnknownParameter(e)) => {
@@ -373,60 +393,93 @@ impl HomeAssistantInverterAdapter {
                     "⚠️ [ADAPTER] Direct VPP parameter unknown to the integration on {} ({e:#}); retrying once via mode 0",
                     inverter_id
                 );
-                self.write_vpp_once(control_prefix, VppCommand::Exit)
+                match self
+                    .write_vpp_once(inverter_id, control_prefix, VppCommand::Exit)
                     .await
-                    .map_err(VppWriteError::into_inner)?;
-                self.vpp_written.lock().remove(control_prefix);
-                self.write_vpp_once(control_prefix, command)
-                    .await
-                    .map_err(VppWriteError::into_inner)
+                {
+                    Ok(()) => {
+                        self.vpp_written.lock().remove(control_prefix);
+                        self.write_vpp_once(inverter_id, control_prefix, command)
+                            .await
+                            .map_err(VppWriteError::into_inner)
+                    }
+                    Err(e) => Err(e.into_inner()),
+                }
             }
+        };
+        if result.is_err() {
+            // An entity renamed, orphaned or a layout changed under us: resolved again
+            self.vpp_entities.invalidate(inverter_id, control_prefix);
         }
+        result
     }
 
     async fn write_vpp_once(
         &self,
+        inverter_id: &str,
         control_prefix: &str,
         command: VppCommand,
     ) -> std::result::Result<(), VppWriteError> {
-        let prefix = control_prefix.replace('.', "_");
+        let entities = self
+            .vpp_entities
+            .get(&self.client, inverter_id, control_prefix, None)
+            .await
+            .map_err(|e| {
+                VppWriteError::Other(anyhow::Error::from(e).context(format!(
+                    "Cannot resolve the direct VPP entities for {command}"
+                )))
+            })?;
         let (parameters, select) = {
-            let written = self.vpp_written.lock();
+            let mut written = self.vpp_written.lock();
+            if written
+                .get(control_prefix)
+                .is_some_and(|w| w.layout.is_some_and(|l| l != entities.layout))
+            {
+                written.remove(control_prefix);
+            }
             vpp_write_plan(written.get(control_prefix), command, Instant::now())
         };
         for (key, value) in parameters {
-            let entity_id = format!("number.{prefix}_remotecontrol_{key}_direct");
-            // An uncapped PV limit is clamped to the entity's maximum (unknown: as requested)
-            let written = if key == "pv_power_limit" {
-                match self.client.get_state(&entity_id).await {
-                    Ok(state) => number_max_attribute(&state.attributes)
-                        .map_or(value, |max| value.min(i64::from(max))),
-                    Err(_) => value,
+            let write = entities.parameter(key, value);
+            let (service, data, shown) = match &write {
+                crate::ha::vpp_entities::ParamWrite::Number { entity_id, value } => {
+                    // An uncapped PV limit is clamped to the entity's maximum (unknown: as
+                    // requested)
+                    let value = if key == "pv_power_limit" {
+                        match self.client.get_state(entity_id).await {
+                            Ok(state) => number_max_attribute(&state.attributes)
+                                .map_or(*value, |max| (*value).min(i64::from(max))),
+                            Err(_) => *value,
+                        }
+                    } else {
+                        *value
+                    };
+                    (
+                        "number.set_value",
+                        serde_json::json!({ "entity_id": entity_id, "value": value }),
+                        value.to_string(),
+                    )
                 }
-            } else {
-                value
+                crate::ha::vpp_entities::ParamWrite::Select { entity_id, option } => (
+                    "select.select_option",
+                    serde_json::json!({ "entity_id": entity_id, "option": option }),
+                    format!("'{option}'"),
+                ),
             };
-            let result = self
-                .client
-                .call_service(
-                    "number.set_value",
-                    serde_json::json!({ "entity_id": entity_id, "value": written }),
-                )
-                .await;
+            let result = self.client.call_service(service, data).await;
             let mut written = self.vpp_written.lock();
             match result {
                 Ok(_) => {
-                    written
-                        .entry(control_prefix.to_owned())
-                        .or_default()
-                        .values
-                        .insert(key, value);
+                    let entry = written.entry(control_prefix.to_owned()).or_default();
+                    entry.layout = Some(entities.layout);
+                    entry.values.insert(key, value);
                 }
                 Err(e) => {
                     written.remove(control_prefix);
                     let unknown = is_unknown_vpp_parameter(&e);
                     let e = anyhow::Error::from(e).context(format!(
-                        "Failed to set {entity_id} to {value} for VPP {command}"
+                        "Failed to set {} to {shown} for VPP {command}",
+                        write.entity_id()
                     ));
                     return Err(if unknown {
                         VppWriteError::UnknownParameter(e)
@@ -443,12 +496,12 @@ impl HomeAssistantInverterAdapter {
             );
             return Ok(());
         }
-        let entity_id = format!("select.{prefix}_modbus_power_control_direct");
+        let (entity_id, option) = entities.mode_select(command);
         let result = self
             .client
             .call_service(
                 "select.select_option",
-                serde_json::json!({ "entity_id": entity_id, "option": command.select_option() }),
+                serde_json::json!({ "entity_id": entity_id, "option": option }),
             )
             .await;
         let mut written = self.vpp_written.lock();
@@ -457,6 +510,7 @@ impl HomeAssistantInverterAdapter {
                 let entry = written.entry(control_prefix.to_owned()).or_default();
                 entry.mode = Some(command.mode());
                 entry.selected_at = Some(Instant::now());
+                entry.layout = Some(entities.layout);
                 debug!(
                     "✅ [ADAPTER] Direct VPP {} written via {}",
                     command, entity_id
@@ -466,10 +520,7 @@ impl HomeAssistantInverterAdapter {
             Err(e) => {
                 written.remove(control_prefix);
                 Err(VppWriteError::Other(anyhow::Error::from(e).context(
-                    format!(
-                        "Failed to set {entity_id} to '{}' for VPP {command}",
-                        command.select_option()
-                    ),
+                    format!("Failed to set {entity_id} to '{option}' for VPP {command}"),
                 )))
             }
         }
@@ -1339,24 +1390,37 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
 
         // Direct VPP read-back (input 0x100), decoded with the integration's labels only
         let vpp_mode = if self.vpp_direct {
-            let entity = format!(
-                "sensor.{}_modbus_power_control",
-                inverter_id.replace('.', "_")
-            );
+            let control_prefix = self.mapper.control_prefix(inverter_id);
+            // The read-back stays on the main device in every solax-modbus release: no
+            // resolution of its own (the cached one when there is one)
+            let entity = self
+                .vpp_entities
+                .cached(inverter_id, control_prefix)
+                .map_or_else(
+                    || {
+                        crate::ha::vpp::VppEntities::fallback(inverter_id, control_prefix, "")
+                            .readback()
+                    },
+                    |entities| entities.readback(),
+                );
             let mode = match self.client.get_state(&entity).await {
                 Ok(state) => fluxion_core::vpp::decode_power_control(&state.state),
                 Err(e) => {
                     debug!("VPP read-back {} unreadable: {}", entity, e);
+                    if matches!(e, crate::ha::errors::HaError::EntityNotFound(_)) {
+                        self.vpp_entities.invalidate(inverter_id, control_prefix);
+                    }
                     None
                 }
             };
-            if let Some(mode) = mode
-                && let Some(written) = self
-                    .vpp_written
+            let lapsed = mode.is_some_and(|mode| {
+                self.vpp_written
                     .lock()
-                    .get_mut(self.mapper.control_prefix(inverter_id))
-            {
-                written.note_readback(mode, Instant::now());
+                    .get_mut(control_prefix)
+                    .is_some_and(|written| written.note_readback(mode, Instant::now()))
+            });
+            if lapsed {
+                self.vpp_entities.invalidate(inverter_id, control_prefix);
             }
             mode
         } else {
@@ -1503,6 +1567,7 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
                     &self.client,
                     inverter_id,
                     control_prefix,
+                    &self.vpp_entities,
                 )
                 .await;
             }
@@ -4779,6 +4844,7 @@ mod tests {
             mode: Some(8),
             values: m8(1000).parameters().into_iter().collect(),
             selected_at: Some(t0),
+            layout: Some(crate::ha::vpp::Layout::Legacy),
         };
         // Parameters change every 10 s: no select until the refresh is due
         let (params, select) =
@@ -4810,6 +4876,7 @@ mod tests {
             mode: Some(8),
             values: command.parameters().into_iter().collect(),
             selected_at: Some(t0),
+            layout: Some(crate::ha::vpp::Layout::Legacy),
         };
         let at = t0 + Duration::from_secs(10);
         // Entry: (30000, 3000) → (5000, 0)
@@ -4908,7 +4975,10 @@ mod tests {
             }],
             false,
             crate::ha::vpp::ReadScope::All,
-            &crate::ha::vpp::UpdateIds::default(),
+            (
+                &crate::ha::vpp::UpdateIds::default(),
+                &crate::ha::vpp_entities::VppEntityCache::new(None),
+            ),
         )
         .await;
         let crate::ha::vpp::Attempt::Decided(path, _) = attempt else {

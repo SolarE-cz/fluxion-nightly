@@ -10,6 +10,14 @@ track what changes have been documented. Last edit: commit `cdb36c8` (2026-12-15
 
 ## [Unreleased]
 
+## [0.2.84] - 2026-12-16
+
+### Fixed
+
+- Support direct VPP with SolaX Modbus 2026.12.01, including the separate mode 8
+  control and its duration and exit settings. Resolve renamed controls through
+  the Home Assistant entity registry and keep supporting the previous layout.
+
 ## [0.2.83] - 2026-12-15
 
 ### Fixed

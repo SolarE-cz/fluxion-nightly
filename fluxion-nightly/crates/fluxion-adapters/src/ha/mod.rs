@@ -25,6 +25,7 @@ pub mod solar_forecast_fetcher;
 pub mod transport;
 pub mod types;
 pub mod vpp;
+pub mod vpp_entities;
 pub mod ws;
 
 pub use adapters::{

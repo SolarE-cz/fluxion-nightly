@@ -84,6 +84,7 @@ fn start_vpp_path_decision(
     client: Arc<fluxion_adapters::HomeAssistantClient>,
     config: &config::AppConfig,
     state: fluxion_core::vpp::VppPathState,
+    vpp_entities: Arc<fluxion_adapters::ha::vpp::VppEntityCache>,
 ) {
     let inverters: Vec<fluxion_adapters::ha::vpp::VppInverter> = config
         .inverters
@@ -129,6 +130,7 @@ fn start_vpp_path_decision(
         let inverters = inverters.clone();
         let updates = updates.clone();
         let path = path.clone();
+        let vpp_entities = vpp_entities.clone();
         async move {
             fluxion_adapters::ha::vpp::live_attempt(
                 &client,
@@ -137,7 +139,7 @@ fn start_vpp_path_decision(
                 &inverters,
                 &path,
                 full,
-                &updates,
+                (&updates, &vpp_entities),
             )
             .await
         }
@@ -440,11 +442,16 @@ fn initialize_and_run() -> Result<()> {
     // run's state; the config keeps the user's value (N8)
     let vpp_path = fluxion_core::vpp::VppPathState::default();
     fluxion_core::vpp::register_served_path(vpp_path.clone());
+    // Direct VPP entities resolved by key (entity registry), shared by the check and the writes
+    let vpp_entities = Arc::new(fluxion_adapters::ha::vpp::VppEntityCache::for_client(
+        &ha_client,
+    ));
     start_vpp_path_decision(
         &runtime_handle,
         ha_client.clone(),
         &config,
         vpp_path.clone(),
+        vpp_entities.clone(),
     );
 
     // Create data sources
@@ -499,6 +506,7 @@ fn initialize_and_run() -> Result<()> {
         .with_pv_extra_prefixes(pv_extra_prefixes)
         .with_battery_soc_weights(battery_soc_weights)
         .with_soc_always_uncertain(soc_always_uncertain)
+        .with_vpp_entities(vpp_entities)
         // The VPP read-back is read whenever direct VPP may run (the path can switch to it)
         .with_vpp_direct(config.control.vpp_direct_enabled && config.control.mode_control_enabled);
     // Shared with the pre-wake system, so both use one awaken rate limit

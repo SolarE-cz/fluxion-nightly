@@ -14,7 +14,7 @@
 //! and the choice between it and the EEPROM mode writes (the automatic fallback).
 
 use crate::ha::client::HomeAssistantClient;
-use fluxion_core::vpp::VppCommand;
+pub use crate::ha::vpp_entities::{Layout, VppEntities, VppEntityCache};
 use tracing::{debug, info, warn};
 
 /// Oldest solax-modbus with the full-block FC16 direct VPP write (2026.09.2 wrote each register
@@ -30,62 +30,27 @@ pub const TARGET_SET_TYPE_KEYS: [&str; 2] = [
 /// The target set type FluxION needs
 pub const TARGET_SET_TYPE: &str = "Set";
 
-/// Parameter keys of `commands`, sorted, without duplicates
-fn parameter_keys(commands: &[VppCommand]) -> Vec<&'static str> {
-    let mut keys: Vec<&str> = commands
-        .iter()
-        .flat_map(|c| c.parameters().into_iter().map(|(key, _)| key))
-        .collect();
-    keys.sort_unstable();
-    keys.dedup();
-    keys
-}
-
-/// The entities of modes 1–7 that every direct VPP inverter needs: the mode select, the modes
-/// 1–7 target-set-type select and the numbers of modes 4, 6 and 7 (control prefix), and the
-/// read-back sensor (sensor prefix = inverter id).
+/// Today's (legacy layout, `<prefix>_<key>`) entities of modes 1–7 every direct VPP inverter
+/// needs: the mode select, the modes 1–7 target-set-type select and the numbers of modes 4, 6
+/// and 7 (control prefix), and the read-back sensor (sensor prefix = inverter id). See
+/// [`VppEntities::base_entities`] for the resolved ones.
 #[must_use]
 pub fn base_entities(sensor_prefix: &str, control_prefix: &str) -> Vec<String> {
-    let control = control_prefix.replace('.', "_");
-    let mut entities = vec![
-        format!("select.{control}_modbus_power_control_direct"),
-        format!("select.{control}_{}", TARGET_SET_TYPE_KEYS[0]),
-    ];
-    entities.extend(
-        parameter_keys(&[VppCommand::ChargeOnly, VppCommand::Push { push_w: 0 }])
-            .iter()
-            .map(|key| format!("number.{control}_remotecontrol_{key}_direct")),
-    );
-    entities.push(format!(
-        "sensor.{}_modbus_power_control",
-        sensor_prefix.replace('.', "_")
-    ));
-    entities
+    VppEntities::fallback(sensor_prefix, control_prefix, "").base_entities()
 }
 
-/// The mode 8/9 entities (target set type, PV limit, push, duration, NextMotion). The X3-Ultra
-/// (GEN5) has none of them in solax-modbus 2026.10.x (owner direction D5).
+/// Today's (legacy layout) mode 8/9 entities (target set type, PV limit, push, duration,
+/// NextMotion). The X3-Ultra (GEN5) has none of them in solax-modbus 2026.10.x (owner
+/// direction D5).
 #[must_use]
 pub fn mode8_entities(control_prefix: &str) -> Vec<String> {
-    let control = control_prefix.replace('.', "_");
-    let mut entities = vec![format!("select.{control}_{}", TARGET_SET_TYPE_KEYS[1])];
-    entities.extend(
-        parameter_keys(&[VppCommand::PvAndBattery {
-            pv_limit_w: 0,
-            push_w: 0,
-        }])
-        .iter()
-        .map(|key| format!("number.{control}_remotecontrol_{key}_direct")),
-    );
-    entities
+    VppEntities::fallback("", control_prefix, "").mode8_entities()
 }
 
-/// Every entity direct VPP uses on an inverter with mode 8
+/// Every entity direct VPP uses on an inverter with mode 8 (legacy layout, today's ids)
 #[must_use]
 pub fn required_entities(sensor_prefix: &str, control_prefix: &str) -> Vec<String> {
-    let mut entities = base_entities(sensor_prefix, control_prefix);
-    entities.extend(mode8_entities(control_prefix));
-    entities
+    VppEntities::fallback(sensor_prefix, control_prefix, "").required_entities()
 }
 
 /// Parse "2026.10.01" / "v2026.10.1" into numeric parts; `None` when not numeric.
@@ -170,22 +135,16 @@ fn unavailable(state: &str) -> bool {
 async fn ensure_target_set_type(
     client: &HomeAssistantClient,
     states: &[crate::ha::types::HaEntityState],
-    sensor_prefix: &str,
-    control_prefix: &str,
+    entities: &VppEntities,
     debug: bool,
     found: &mut Preconditions,
 ) {
-    let control = control_prefix.replace('.', "_");
-    let readback_id = format!(
-        "sensor.{}_modbus_power_control",
-        sensor_prefix.replace('.', "_")
-    );
+    let readback_id = entities.readback();
     let readback = states
         .iter()
         .find(|s| s.entity_id == readback_id)
         .map(|s| s.state.as_str());
-    for key in TARGET_SET_TYPE_KEYS {
-        let entity_id = format!("select.{control}_{key}");
+    for entity_id in entities.target_set_type_selects() {
         let Some(current) = states
             .iter()
             .find(|s| s.entity_id == entity_id)
@@ -308,13 +267,16 @@ pub enum ReadScope {
 }
 
 /// Check the preconditions for the given (sensor prefix, control prefix) inverters. Nothing is
-/// written unless the version and every inverter's entities are in place.
+/// written unless the version and every inverter's entities are in place. The entities are
+/// resolved through `cache` (registry and layout, see [`VppEntityCache`]); a missing one drops
+/// that inverter's resolution, so the next attempt reads the registry again.
 pub async fn check_preconditions(
     client: &HomeAssistantClient,
     inverters: &[(String, String)],
     debug: bool,
     scope: ReadScope,
     updates: &UpdateIds,
+    cache: &VppEntityCache,
 ) -> Preconditions {
     let mut found = Preconditions::default();
     let read = match scope {
@@ -327,17 +289,25 @@ pub async fn check_preconditions(
                 .filter(|id| !UPDATE_ENTITY_IDS.contains(&id.as_str()))
                 .cloned()
                 .collect();
-            let ids: Vec<String> = UPDATE_ENTITY_IDS
+            let mut ids: Vec<String> = UPDATE_ENTITY_IDS
                 .iter()
                 .map(|id| (*id).to_owned())
                 .chain(remembered)
-                .chain(
-                    inverters
-                        .iter()
-                        .flat_map(|(sensor, control)| required_entities(sensor, control)),
-                )
                 .collect();
-            read_entities(client, &ids).await
+            let mut failed = None;
+            for (sensor, control) in inverters {
+                match cache.get(client, sensor, control, None).await {
+                    Ok(entities) => ids.extend(entities.required_entities()),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            match failed {
+                Some(e) => Err(e),
+                None => read_entities(client, &ids).await,
+            }
         }
     };
     let states = match read {
@@ -352,6 +322,18 @@ pub async fn check_preconditions(
     let exists = |entity: &String| states.iter().any(|s| &s.entity_id == entity);
     let mut ready = Vec::new();
     for (sensor_prefix, control_prefix) in inverters {
+        let entities = match cache
+            .get(client, sensor_prefix, control_prefix, Some(&states))
+            .await
+        {
+            Ok(entities) => entities,
+            Err(e) => {
+                found.incomplete.push(format!(
+                    "cannot resolve the {sensor_prefix} VPP entities: {e}"
+                ));
+                continue;
+            }
+        };
         let sensors = format!("sensor.{}_", sensor_prefix.replace('.', "_"));
         // The integration has loaded and polls this inverter
         if !states
@@ -363,7 +345,7 @@ pub async fn check_preconditions(
             ));
             continue;
         }
-        let readback = format!("{sensors}modbus_power_control");
+        let readback = entities.readback();
         if states
             .iter()
             .any(|s| s.entity_id == readback && unavailable(&s.state))
@@ -372,28 +354,40 @@ pub async fn check_preconditions(
             continue;
         }
         let mut missing = false;
-        for entity in base_entities(sensor_prefix, control_prefix) {
+        for entity in entities.base_entities() {
             if !exists(&entity) {
                 found.problems.push(format!("{entity} does not exist"));
                 missing = true;
             }
         }
         // Mode 8 only with all its entities; none (the Ultra) or some: modes 1–7
-        let mode8_missing: Vec<String> = mode8_entities(control_prefix)
-            .into_iter()
+        let all_mode8 = entities.mode8_entities();
+        let mode8_missing: Vec<String> = all_mode8
+            .iter()
             .filter(|entity| !exists(entity))
+            .cloned()
             .collect();
-        if !mode8_missing.is_empty() {
+        if !mode8_missing.is_empty() || entities.mode8_select_missing() {
             found.no_mode8.push(sensor_prefix.clone());
-            if mode8_missing.len() < mode8_entities(control_prefix).len() {
+            if entities.mode8_select_missing() && mode8_missing.is_empty() {
+                found.warnings.push(format!(
+                    "{sensor_prefix}: {} does not offer '{}': modes 1-7 only",
+                    entities.id(crate::ha::vpp_entities::KEY_MODE_8_9),
+                    crate::ha::vpp_entities::MODE8_OPTION
+                ));
+            } else if mode8_missing.len() < all_mode8.len() {
                 found.warnings.push(format!(
                     "{sensor_prefix}: mode 8 entities missing ({}): modes 1-7 only",
                     mode8_missing.join(", ")
                 ));
             }
         }
+        // A resolved set with gaps is read again next time (an entity renamed or added since)
+        if missing || !mode8_missing.is_empty() {
+            cache.invalidate(sensor_prefix, control_prefix);
+        }
         if !missing {
-            ready.push((sensor_prefix, control_prefix));
+            ready.push(entities);
         }
     }
     check_version(&states, &mut found);
@@ -403,16 +397,8 @@ pub async fn check_preconditions(
         .extend(found.update_ids.iter().cloned());
     // The target set type is written only on a complete, otherwise good read
     if found.problems.is_empty() && found.incomplete.is_empty() {
-        for (sensor_prefix, control_prefix) in ready {
-            ensure_target_set_type(
-                client,
-                &states,
-                sensor_prefix,
-                control_prefix,
-                debug,
-                &mut found,
-            )
-            .await;
+        for entities in ready {
+            ensure_target_set_type(client, &states, &entities, debug, &mut found).await;
         }
     }
     found
@@ -425,29 +411,22 @@ pub async fn ensure_target_set_type_now(
     client: &HomeAssistantClient,
     sensor_prefix: &str,
     control_prefix: &str,
+    cache: &VppEntityCache,
 ) -> anyhow::Result<()> {
-    let control = control_prefix.replace('.', "_");
-    let ids: Vec<String> = TARGET_SET_TYPE_KEYS
-        .iter()
-        .map(|key| format!("select.{control}_{key}"))
-        .chain([format!(
-            "sensor.{}_modbus_power_control",
-            sensor_prefix.replace('.', "_")
-        )])
+    let entities = cache
+        .get(client, sensor_prefix, control_prefix, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot resolve the VPP entities: {e}"))?;
+    let ids: Vec<String> = entities
+        .target_set_type_selects()
+        .into_iter()
+        .chain([entities.readback()])
         .collect();
     let states = read_entities(client, &ids)
         .await
         .map_err(|e| anyhow::anyhow!("cannot read the target set type: {e}"))?;
     let mut found = Preconditions::default();
-    ensure_target_set_type(
-        client,
-        &states,
-        sensor_prefix,
-        control_prefix,
-        false,
-        &mut found,
-    )
-    .await;
+    ensure_target_set_type(client, &states, &entities, false, &mut found).await;
     for warning in &found.warnings {
         warn!("⚠️ Direct VPP: {}", warning);
     }
@@ -472,7 +451,7 @@ pub async fn live_attempt(
     inverters: &[VppInverter],
     state: &fluxion_core::vpp::VppPathState,
     full: bool,
-    updates: &UpdateIds,
+    discovery: (&UpdateIds, &VppEntityCache),
 ) -> Attempt {
     let debug = state.debug();
     let scope = if full {
@@ -487,7 +466,7 @@ pub async fn live_attempt(
         inverters,
         debug,
         scope,
-        updates,
+        discovery,
     )
     .await;
     if let Attempt::Decided(path, _) = &attempt
@@ -531,7 +510,7 @@ pub async fn resolve_path(
     inverters: &[VppInverter],
     debug: bool,
     scope: ReadScope,
-    updates: &UpdateIds,
+    discovery: (&UpdateIds, &VppEntityCache),
 ) -> Attempt {
     if !enabled {
         return Attempt::Decided(
@@ -557,7 +536,8 @@ pub async fn resolve_path(
         .iter()
         .map(|inv| (inv.id.clone(), inv.control_prefix.clone()))
         .collect();
-    let checked = check_preconditions(client, &prefixes, debug, scope, updates).await;
+    let (updates, cache) = discovery;
+    let checked = check_preconditions(client, &prefixes, debug, scope, updates, cache).await;
     if !checked.problems.is_empty() {
         Attempt::Decided(
             VppPath::Eeprom(checked.problems.join("; ")),
@@ -673,6 +653,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluxion_core::vpp::VppCommand;
     use mockito::Server;
 
     #[test]
@@ -771,6 +752,7 @@ mod tests {
             false,
             ReadScope::All,
             &UpdateIds::default(),
+            &VppEntityCache::new(None),
         )
         .await
     }
@@ -895,7 +877,7 @@ mod tests {
                 &one,
                 false,
                 ReadScope::All,
-                &UpdateIds::default()
+                (&UpdateIds::default(), &VppEntityCache::new(None)),
             )
             .await,
             Attempt::Decided(
@@ -910,7 +892,7 @@ mod tests {
             &one,
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await
         else {
@@ -928,7 +910,7 @@ mod tests {
             &other,
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await
         else {
@@ -964,7 +946,7 @@ mod tests {
             &[solax("solax")],
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await;
         assert_eq!(
@@ -978,7 +960,7 @@ mod tests {
             &[solax("ultra")],
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await;
         let Attempt::Decided(path, warnings) = attempt else {
@@ -999,7 +981,7 @@ mod tests {
             &[solax("other")],
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await
         else {
@@ -1014,7 +996,7 @@ mod tests {
             &[solax("missing")],
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await;
         assert!(matches!(attempt, Attempt::Incomplete(_)), "{attempt:?}");
@@ -1076,7 +1058,7 @@ mod tests {
             &[solax("solax")],
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await;
         let Attempt::Decided(VppPath::Eeprom(reason), _) = attempt else {
@@ -1100,7 +1082,7 @@ mod tests {
                 &[solax("solax")],
                 false,
                 ReadScope::All,
-                &UpdateIds::default(),
+                (&UpdateIds::default(), &VppEntityCache::new(None)),
             )
             .await,
             Attempt::Decided(VppPath::Direct { no_mode8: vec![] }, vec![])
@@ -1121,7 +1103,7 @@ mod tests {
             &[solax("solax")],
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await;
         assert!(
@@ -1256,7 +1238,7 @@ mod tests {
             &[solax("solax")],
             false,
             ReadScope::All,
-            &UpdateIds::default(),
+            (&UpdateIds::default(), &VppEntityCache::new(None)),
         )
         .await;
         assert!(matches!(&attempt, Attempt::Decided(VppPath::Eeprom(_), _)));
@@ -1312,7 +1294,17 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        let mut mocks = Vec::new();
+        let mut mocks = vec![
+            server
+                .mock(
+                    "GET",
+                    "/api/states/select.solax_remote_control_power_control_mode_direct",
+                )
+                .with_status(404)
+                .expect(1)
+                .create_async()
+                .await,
+        ];
         for (id, body) in entity_states(&required_entities("solax", "solax"), None)
             .into_iter()
             .map(|s| (s["entity_id"].as_str().unwrap().to_owned(), s))
@@ -1325,7 +1317,11 @@ mod tests {
                 server
                     .mock("GET", format!("/api/states/{id}").as_str())
                     .with_body(body.to_string())
-                    .expect(1)
+                    .expect(if id == "select.solax_modbus_power_control_direct" {
+                        2
+                    } else {
+                        1
+                    })
                     .create_async()
                     .await,
             );
@@ -1348,7 +1344,7 @@ mod tests {
                 &[solax("solax")],
                 false,
                 ReadScope::Targeted,
-                &UpdateIds::default(),
+                (&UpdateIds::default(), &VppEntityCache::new(None)),
             )
             .await,
             Attempt::Decided(VppPath::Direct { no_mode8: vec![] }, vec![])
@@ -1391,14 +1387,24 @@ mod tests {
             &[solax("solax")],
             false,
             ReadScope::All,
-            &updates,
+            (&updates, &VppEntityCache::new(None)),
         )
         .await;
         assert!(matches!(first, Attempt::Incomplete(_)), "{first:?}");
 
         // Targeted retry: reads it by id and decides
         let mut server = Server::new_async().await;
-        let mut mocks = Vec::new();
+        let mut mocks = vec![
+            server
+                .mock(
+                    "GET",
+                    "/api/states/select.solax_remote_control_power_control_mode_direct",
+                )
+                .with_status(404)
+                .expect(1)
+                .create_async()
+                .await,
+        ];
         for state in entity_states(&required_entities("solax", "solax"), None)
             .into_iter()
             .chain([titled])
@@ -1408,7 +1414,11 @@ mod tests {
                 server
                     .mock("GET", format!("/api/states/{id}").as_str())
                     .with_body(state.to_string())
-                    .expect(1)
+                    .expect(if id == "select.solax_modbus_power_control_direct" {
+                        2
+                    } else {
+                        1
+                    })
                     .create_async()
                     .await,
             );
@@ -1429,7 +1439,7 @@ mod tests {
                 &[solax("solax")],
                 false,
                 ReadScope::Targeted,
-                &updates,
+                (&updates, &VppEntityCache::new(None)),
             )
             .await,
             Attempt::Decided(VppPath::Direct { no_mode8: vec![] }, vec![])
@@ -1473,7 +1483,7 @@ mod tests {
                 &[solax("solax")],
                 &state,
                 true,
-                &UpdateIds::default(),
+                (&UpdateIds::default(), &VppEntityCache::new(None)),
             )
             .await;
             assert!(
@@ -1540,6 +1550,7 @@ mod target_set_type_tests {
             debug,
             ReadScope::All,
             &UpdateIds::default(),
+            &VppEntityCache::new(None),
         )
         .await;
         write.assert_async().await;
@@ -1629,7 +1640,7 @@ mod target_check_tests {
             .create_async()
             .await;
         let client = HomeAssistantClient::new(server.url(), "t").unwrap();
-        ensure_target_set_type_now(&client, "solax", "solax")
+        ensure_target_set_type_now(&client, "solax", "solax", &VppEntityCache::new(None))
             .await
             .expect("set");
         write.assert_async().await;
@@ -1642,7 +1653,7 @@ mod target_check_tests {
             .create_async()
             .await;
         let client = HomeAssistantClient::new(server.url(), "t").unwrap();
-        let err = ensure_target_set_type_now(&client, "solax", "solax")
+        let err = ensure_target_set_type_now(&client, "solax", "solax", &VppEntityCache::new(None))
             .await
             .expect_err("not settable");
         assert!(err.to_string().contains("target_set_type"), "{err}");
@@ -1662,7 +1673,7 @@ mod target_check_tests {
             .create_async()
             .await;
         let client = HomeAssistantClient::new(server.url(), "t").unwrap();
-        let err = ensure_target_set_type_now(&client, "solax", "solax")
+        let err = ensure_target_set_type_now(&client, "solax", "solax", &VppEntityCache::new(None))
             .await
             .expect_err("write failed");
         assert!(!err.is::<fluxion_core::vpp::TargetTypeRefused>(), "{err:#}");
@@ -1674,7 +1685,7 @@ mod target_check_tests {
             .create_async()
             .await;
         let client = HomeAssistantClient::new(server.url(), "t").unwrap();
-        let err = ensure_target_set_type_now(&client, "solax", "solax")
+        let err = ensure_target_set_type_now(&client, "solax", "solax", &VppEntityCache::new(None))
             .await
             .expect_err("read failed");
         assert!(!err.is::<fluxion_core::vpp::TargetTypeRefused>(), "{err:#}");
@@ -1692,9 +1703,10 @@ mod target_check_tests {
             let mut server = Server::new_async().await;
             let _states = site(&mut server, "Update", vpp).await;
             let client = HomeAssistantClient::new(server.url(), "t").unwrap();
-            let err = ensure_target_set_type_now(&client, "solax", "solax")
-                .await
-                .expect_err("not Set");
+            let err =
+                ensure_target_set_type_now(&client, "solax", "solax", &VppEntityCache::new(None))
+                    .await
+                    .expect_err("not Set");
             let refused = err.is::<fluxion_core::vpp::TargetTypeRefused>();
             assert_eq!(refused, !vpp.starts_with('u'), "{vpp}: {err:#}");
         }
@@ -1722,7 +1734,7 @@ mod target_check_tests {
             .create_async()
             .await;
         let client = HomeAssistantClient::new(server.url(), "t").unwrap();
-        let err = ensure_target_set_type_now(&client, "solax", "solax")
+        let err = ensure_target_set_type_now(&client, "solax", "solax", &VppEntityCache::new(None))
             .await
             .expect_err("not Set");
         assert!(!err.is::<fluxion_core::vpp::TargetTypeRefused>(), "{err:#}");
