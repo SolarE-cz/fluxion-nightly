@@ -23,6 +23,7 @@ use tracing::{debug, error, info, warn};
 use crate::ha::actuation::{self, ActuationGuardConfig, ActuationState};
 use crate::ha::client::HomeAssistantClient;
 use fluxion_core::continuous_systems::STATE_STALE_SECS;
+use fluxion_core::control_writes::ControlWriteLog;
 use fluxion_core::pricing::parse_spot_price_response;
 use fluxion_core::vpp::{PV_UNCAPPED_W, VppCommand};
 use fluxion_core::{
@@ -83,6 +84,8 @@ pub struct HomeAssistantInverterAdapter {
     vpp_written: Mutex<HashMap<String, VppWritten>>,
     /// Direct VPP entities per inverter, resolved by key (shared with the startup check)
     vpp_entities: Arc<crate::ha::vpp::VppEntityCache>,
+    /// EEPROM and direct VPP writes sent (for `sensor.fluxion_control_path`)
+    write_log: ControlWriteLog,
 }
 
 /// Liveness of an entity prefix from its heartbeat entities
@@ -352,6 +355,7 @@ impl HomeAssistantInverterAdapter {
             vpp_direct: false,
             vpp_written: Mutex::new(HashMap::new()),
             vpp_entities,
+            write_log: ControlWriteLog::in_memory(),
         }
     }
 
@@ -368,6 +372,19 @@ impl HomeAssistantInverterAdapter {
     pub fn with_vpp_direct(mut self, enabled: bool) -> Self {
         self.vpp_direct = enabled;
         self
+    }
+
+    /// Count the EEPROM and direct VPP writes in `log` (shared with the entity publisher)
+    #[must_use]
+    pub fn with_write_log(mut self, log: ControlWriteLog) -> Self {
+        self.write_log = log;
+        self
+    }
+
+    /// The write log this adapter counts into
+    #[must_use]
+    pub fn write_log(&self) -> ControlWriteLog {
+        self.write_log.clone()
     }
 
     /// Write one direct VPP command: the changed parameters, then the mode select (see
@@ -1108,16 +1125,18 @@ impl HomeAssistantInverterAdapter {
             debug!("   {} already {}%", entity_id, target);
             return Ok(());
         }
-        self.client
-            .call_service(
+        let (result, sent) = self
+            .client
+            .call_service_counted(
                 "number.set_value",
                 serde_json::json!({
                     "entity_id": entity_id,
                     "value": target,
                 }),
             )
-            .await
-            .with_context(|| format!("Failed to set {entity_id} to {target}%"))?;
+            .await;
+        self.write_log.record_eeprom_n(Utc::now(), &entity_id, sent);
+        result.with_context(|| format!("Failed to set {entity_id} to {target}%"))?;
         info!("✅ [ADAPTER] {} set to {}%", entity_id, target);
         Ok(())
     }
@@ -1542,6 +1561,7 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
                     .await;
                 }
                 self.write_vpp(inverter_id, control_prefix, *vpp).await?;
+                self.write_log.record_vpp(Utc::now());
                 // The "grid charge did not start" check only for a grid charge (mode 4)
                 let mode = if vpp.grid_charges() {
                     InverterOperationMode::ForceCharge
@@ -1625,22 +1645,24 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
                         change.option
                     );
 
-                    self.client
-                        .call_service(
+                    let (result, sent) = self
+                        .client
+                        .call_service_counted(
                             "select.select_option",
                             serde_json::json!({
                                 "entity_id": change.entity_id,
                                 "option": change.option,
                             }),
                         )
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed to set {} to '{}' for mode {:?}",
-                                change.entity_id, change.option, mode
-                            )
-                        })?;
-
+                        .await;
+                    self.write_log
+                        .record_eeprom_n(Utc::now(), &change.entity_id, sent);
+                    result.with_context(|| {
+                        format!(
+                            "Failed to set {} to '{}' for mode {:?}",
+                            change.entity_id, change.option, mode
+                        )
+                    })?;
                     info!(
                         "✅ [ADAPTER] Set {} = '{}'",
                         change.entity_id, change.option
@@ -1698,22 +1720,23 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
                 debug!("   Entity: {}", entity_id);
                 debug!("   Limit: {}W", limit_w);
 
-                self.client
-                    .call_service(
+                let (result, sent) = self
+                    .client
+                    .call_service_counted(
                         "number.set_value",
                         serde_json::json!({
                             "entity_id": entity_id,
                             "value": limit_w,
                         }),
                     )
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Failed to set export limit to {}W for {}",
-                            limit_w, inverter_id
-                        )
-                    })?;
-
+                    .await;
+                self.write_log.record_eeprom_n(Utc::now(), &entity_id, sent);
+                result.with_context(|| {
+                    format!(
+                        "Failed to set export limit to {}W for {}",
+                        limit_w, inverter_id
+                    )
+                })?;
                 info!("✅ [ADAPTER] Export limit set successfully");
             }
             InverterCommand::SetBackupMode { .. }
@@ -4691,7 +4714,10 @@ mod tests {
         let mut server = isolated_server().await;
         mock_state(&mut server, "select.solax_inverter_lock_state", "Unlocked").await;
         let calls = record_services(&mut server).await;
-        let adapter = control_prefix_adapter(server.url()).with_vpp_direct(true);
+        let log = ControlWriteLog::in_memory();
+        let adapter = control_prefix_adapter(server.url())
+            .with_vpp_direct(true)
+            .with_write_log(log.clone());
         let m8 = |pv_limit_w, push_w| VppCommand::PvAndBattery { pv_limit_w, push_w };
         let steps: Vec<(VppCommand, Vec<(String, serde_json::Value)>)> = vec![
             // First write: every parameter, then the select
@@ -4756,6 +4782,10 @@ mod tests {
             let got = std::mem::take(&mut *calls.lock().unwrap());
             assert_eq!(got, expected, "step {n_step}: {command}");
         }
+        // Direct VPP writes are volatile: no EEPROM write counted, the last VPP write is known
+        let counts = log.counts(Utc::now());
+        assert_eq!(counts.eeprom_writes_total, 0);
+        assert!(counts.last_vpp_write.is_some());
     }
 
     /// The integration's text for a parameter of an active mode it does not know
@@ -4922,7 +4952,8 @@ mod tests {
         )
         .await;
         let calls = record_services(&mut server).await;
-        let adapter = control_prefix_adapter(server.url());
+        let log = ControlWriteLog::in_memory();
+        let adapter = control_prefix_adapter(server.url()).with_write_log(log.clone());
         adapter
             .write_command(
                 "solax",
@@ -4930,6 +4961,12 @@ mod tests {
             )
             .await
             .unwrap();
+        // The minimum SOC is an inverter setting: one EEPROM write
+        let counts = log.counts(Utc::now());
+        assert_eq!(counts.eeprom_writes_total, 1);
+        assert_eq!(counts.eeprom_writes_24h, 1);
+        assert!(counts.last_eeprom_write.is_some());
+        assert_eq!(counts.last_vpp_write, None);
         assert_eq!(
             *calls.lock().unwrap(),
             vec![(
@@ -4990,7 +5027,10 @@ mod tests {
         assert!(reason.contains("does not exist"), "{reason}");
         assert!(calls.lock().unwrap().is_empty(), "no write while checking");
 
-        let adapter = control_prefix_adapter(server.url()).with_vpp_direct(path.is_direct());
+        let log = ControlWriteLog::in_memory();
+        let adapter = control_prefix_adapter(server.url())
+            .with_vpp_direct(path.is_direct())
+            .with_write_log(log.clone());
         adapter
             .write_command(
                 "solax",
@@ -4998,6 +5038,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // Each select of the mode change is one EEPROM write
+        assert_eq!(log.counts(Utc::now()).eeprom_writes_total, 2);
         let select = |entity: &str, option: &str| {
             (
                 "select/select_option".to_owned(),

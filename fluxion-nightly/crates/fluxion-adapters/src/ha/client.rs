@@ -211,6 +211,31 @@ impl HomeAssistantClient {
     /// # }
     /// ```
     pub async fn call_service(&self, service: &str, data: Value) -> HaResult<()> {
+        self.call_service_counted(service, data).await.0
+    }
+
+    /// [`Self::call_service`] that also says how many requests may have changed the target: the
+    /// acknowledged one, plus each retried request that failed after it may have been sent
+    /// (a timeout, a dropped connection), since HA can still have run it. A refused connection
+    /// and an error reply count 0. For the EEPROM write count, where counting high is the safe
+    /// side.
+    pub async fn call_service_counted(&self, service: &str, data: Value) -> (HaResult<()>, u32) {
+        let mut maybe_sent = 0;
+        let result = self
+            .call_service_inner(service, data, &mut maybe_sent)
+            .await;
+        if result.is_ok() {
+            maybe_sent += 1;
+        }
+        (result, maybe_sent)
+    }
+
+    async fn call_service_inner(
+        &self,
+        service: &str,
+        data: Value,
+        maybe_sent: &mut u32,
+    ) -> HaResult<()> {
         let parts: Vec<&str> = service.split('.').collect();
         if parts.len() != 2 {
             error!("❌ [HA ERROR] Invalid service format: {}", service);
@@ -229,14 +254,17 @@ impl HomeAssistantClient {
         debug!("   URL: {}", url);
 
         let response = self
-            .retry_request(|| async {
-                self.client
-                    .post(&url)
-                    .bearer_auth(&self.token)
-                    .json(&data)
-                    .send()
-                    .await
-            })
+            .retry_request_counted(
+                || async {
+                    self.client
+                        .post(&url)
+                        .bearer_auth(&self.token)
+                        .json(&data)
+                        .send()
+                        .await
+                },
+                maybe_sent,
+            )
             .await?;
 
         let status = response.status();
@@ -484,7 +512,23 @@ impl HomeAssistantClient {
     }
 
     /// Retry a request with exponential backoff
-    async fn retry_request<F, Fut>(&self, mut request_fn: F) -> HaResult<reqwest::Response>
+    async fn retry_request<F, Fut>(&self, request_fn: F) -> HaResult<reqwest::Response>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    {
+        let mut maybe_sent = 0;
+        self.retry_request_counted(request_fn, &mut maybe_sent)
+            .await
+    }
+
+    /// [`Self::retry_request`]; `maybe_sent` counts the failed attempts that may have reached
+    /// HA (any error but a refused connection)
+    async fn retry_request_counted<F, Fut>(
+        &self,
+        mut request_fn: F,
+        maybe_sent: &mut u32,
+    ) -> HaResult<reqwest::Response>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -494,7 +538,14 @@ impl HomeAssistantClient {
 
         loop {
             attempts += 1;
-            match request_fn().await {
+            let result = request_fn().await;
+            if let Err(e) = &result
+                && !e.is_connect()
+                && !e.is_builder()
+            {
+                *maybe_sent += 1;
+            }
+            match result {
                 Ok(response) => return Ok(response),
                 Err(e) if attempts >= self.max_retries => {
                     error!("Request failed after {} attempts: {}", attempts, e);

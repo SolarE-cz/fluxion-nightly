@@ -377,7 +377,17 @@ once (one way, logged). The 120 s are wall clock: a read still hanging then is c
 `/api/config` shows the path of this run in `control.vpp_direct_path` ("deciding (...)",
 "direct VPP", "direct VPP (modes 1-7, no mode 8: <inverter>)" or "EEPROM mode writes
 (<reason>)"); `control.vpp_direct_enabled` always shows the configured value. Set the
-option to `false` to force the EEPROM mode writes. Both target-set-type selects (`select.<control prefix>_remote_control_target_set_type_direct`,
+option to `false` to force the EEPROM mode writes.
+Home Assistant shows the same in `sensor.fluxion_control_path` (refreshed every minute when it
+changes, else every 15 min): state `direct_vpp`, `eeprom` or `off` (mode control off, or the
+startup check still deciding), with the attributes `path_description`, `vpp_modes` (`mode_8` or
+`modes_1_7`), `no_mode8`, `reason` (when not direct VPP), `eeprom_writes_24h`,
+`eeprom_writes_total`, `last_eeprom_write` and `last_vpp_write`. An EEPROM write is every work
+mode, manual mode, charger use mode, Back Up minimum SOC, export limit or HotStandBy write the
+add-on sends, including the basic work mode switch on direct VPP; the counts are kept in
+`/data/eeprom_writes.json` across restarts. The FluxION fleet reporter sends them to the fleet
+register, which warns when a site is not on direct VPP or writes the EEPROM more than 6 times a
+day. Both target-set-type selects (`select.<control prefix>_remote_control_target_set_type_direct`,
 `select.<control prefix>_power_control_mode_target_set_type_direct`) must be "Set", since the
 keep-alive relies on a re-sent command restarting its duration. At startup FluxION sets them to
 "Set" while the power control reads Disabled (debug mode only logs "[DEBUG] Would set target

@@ -33,6 +33,7 @@ use crate::ha::plugin::{HaClientResource, HaConfig};
 use crate::ha::ws::{HaWsSession, websocket_url};
 use fluxion_core::DebugModeConfig;
 use fluxion_core::SystemConfig;
+use fluxion_core::control_writes::ControlWriteLog;
 
 /// Stable notification id for the HotStandBy warning
 pub const HOT_STANDBY_NOTIFICATION_ID: &str = "fluxion_hot_standby";
@@ -277,6 +278,7 @@ async fn check_once(
     target: &HotStandbyTarget,
     last_enable: &Mutex<Option<Instant>>,
     debug: bool,
+    write_log: &ControlWriteLog,
 ) -> Result<()> {
     let state = client.get_state(&target.entity_id).await?.state;
     if !needs_enable(target.kind, &state) {
@@ -306,7 +308,10 @@ async fn check_once(
         target.entity_id, state
     );
     let (service, data) = enable_call(target);
-    client.call_service(service, data).await?;
+    // An inverter setting: written to its EEPROM (counted even when the reply is lost)
+    let (result, sent) = client.call_service_counted(service, data).await;
+    write_log.record_eeprom_n(chrono::Utc::now(), &target.entity_id, sent);
+    result?;
     client
         .call_service(
             "persistent_notification.create",
@@ -419,6 +424,7 @@ pub fn hot_standby_system(
     ha_client: Option<Res<HaClientResource>>,
     system_config: Option<Res<SystemConfig>>,
     debug_mode: Option<Res<DebugModeConfig>>,
+    write_log: Option<Res<ControlWriteLog>>,
 ) {
     while let Ok((inverter, target)) = channel.rx.try_recv() {
         match target {
@@ -464,9 +470,10 @@ pub fn hot_standby_system(
         .map(|t| (t.target.clone(), t.last_enable.clone()))
         .collect();
     let client = client.0.clone();
+    let write_log = write_log.map(|l| l.clone()).unwrap_or_default();
     tokio::spawn(async move {
         for (target, last_enable) in checks {
-            if let Err(e) = check_once(&client, &target, &last_enable, debug).await {
+            if let Err(e) = check_once(&client, &target, &last_enable, debug, &write_log).await {
                 warn!("⚠️ HotStandBy check failed for {}: {}", target.entity_id, e);
             }
         }
@@ -749,15 +756,19 @@ mod tests {
         let client = HomeAssistantClient::new(server.url(), "t").unwrap();
         let t = target("switch.solax_hotstandby");
         let last = Mutex::new(None);
+        let log = ControlWriteLog::in_memory();
 
         // Debug: nothing is called
-        check_once(&client, &t, &last, true).await.unwrap();
+        check_once(&client, &t, &last, true, &log).await.unwrap();
         assert!(last.lock().is_none());
+        assert_eq!(log.counts(chrono::Utc::now()).eeprom_writes_total, 0);
 
         // Not debug: enables, then the second check within the hour does nothing
-        check_once(&client, &t, &last, false).await.unwrap();
-        check_once(&client, &t, &last, false).await.unwrap();
+        check_once(&client, &t, &last, false, &log).await.unwrap();
+        check_once(&client, &t, &last, false, &log).await.unwrap();
         turn_on.assert_async().await;
         notify.assert_async().await;
+        // The enable is one EEPROM write
+        assert_eq!(log.counts(chrono::Utc::now()).eeprom_writes_total, 1);
     }
 }

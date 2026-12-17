@@ -6,9 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Note:** When editing this changelog, reference the commit hash at the time of the previous edit to
-track what changes have been documented. Last edit: commit `cdb36c8` (2026-12-15).
+track what changes have been documented. Last edit: commit `10672a6` (2026-12-16).
 
 ## [Unreleased]
+
+## [0.2.85] - 2026-12-16
+
+### Added
+
+- `sensor.fluxion_control_path` shows how FluxION drives the inverter: `direct_vpp`, `eeprom`
+  (the work mode writes, which land in the inverter flash) or `off` (mode control off, or the
+  direct VPP startup check still deciding). Its attributes give the path description, mode 8 or
+  modes 1-7, the reason when it is not direct VPP, the EEPROM writes of the last 24 hours and in
+  total, and the times of the last EEPROM and direct VPP writes. Every work mode, manual mode,
+  charger use mode, Back Up minimum SOC, export limit and HotStandBy write counts, including the
+  one basic work mode switch on direct VPP. A request that may have reached Home Assistant
+  without an answer (a timeout, a retried request) counts too: the count errs high, never low.
+  The counts are kept in `/data/eeprom_writes.json` across restarts, saved in order by one
+  background thread, with the previous save as `eeprom_writes.json.bak`; `counting_since` says
+  since when the total counts, and `eeprom_writes_24h_capped` that the 24 h count hit its limit
+  (4096). A wall clock that jumps by up to a few days drops no write. The fleet reporter sends them to the fleet register, so a site that falls
+  back to the EEPROM writes, or writes them often, shows up there.
 
 ## [0.2.84] - 2026-12-16
 

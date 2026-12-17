@@ -17,6 +17,7 @@ pub mod battery_cost_basis;
 pub mod components;
 pub mod config_events;
 pub mod continuous_systems;
+pub mod control_writes;
 pub mod day_profiling;
 pub mod debug;
 pub mod execution;

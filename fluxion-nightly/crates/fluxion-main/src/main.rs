@@ -152,6 +152,7 @@ async fn vpp_exit_on_shutdown(
     source: Arc<dyn fluxion_core::InverterDataSource>,
     inverters: Vec<String>,
     live: fluxion_core::vpp::VppLive,
+    write_log: fluxion_core::control_writes::ControlWriteLog,
 ) {
     let terminate = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -204,6 +205,8 @@ async fn vpp_exit_on_shutdown(
             info!("✅ Direct VPP mode 0 sent to {:?}", live_inverters);
         }
     }
+    // The saver thread would be cut off by the exit: save the write counts here
+    write_log.flush();
     std::process::exit(0);
 }
 
@@ -501,7 +504,11 @@ fn initialize_and_run() -> Result<()> {
             id
         );
     }
+    // EEPROM and direct VPP writes, counted for sensor.fluxion_control_path (the EEPROM counts
+    // survive restarts in /data)
+    let control_write_log = fluxion_core::control_writes::ControlWriteLog::for_addon();
     let inverter_adapter = HomeAssistantInverterAdapter::new(ha_client.clone(), mapper)
+        .with_write_log(control_write_log.clone())
         .with_guard(actuation_guard)
         .with_pv_extra_prefixes(pv_extra_prefixes)
         .with_battery_soc_weights(battery_soc_weights)
@@ -529,6 +536,7 @@ fn initialize_and_run() -> Result<()> {
             inverter_source.clone(),
             controlled,
             vpp_live.clone(),
+            control_write_log.clone(),
         ));
     }
 
@@ -827,6 +835,7 @@ fn initialize_and_run() -> Result<()> {
         .insert_resource(price_feed_status)
         .insert_resource(vpp_live)
         .insert_resource(vpp_path)
+        .insert_resource(control_write_log)
         .insert_resource(fluxion_core::ConsumptionHistoryDataSourceResource(
             history_source,
         ))

@@ -14,6 +14,7 @@ pub mod actuation;
 pub mod adapters;
 pub mod backtest_history;
 pub mod client;
+pub mod control_path_entity;
 pub mod dashboard_entities;
 pub mod errors;
 pub mod hot_standby;
