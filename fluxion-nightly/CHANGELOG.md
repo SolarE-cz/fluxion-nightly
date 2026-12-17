@@ -6,9 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Note:** When editing this changelog, reference the commit hash at the time of the previous edit to
-track what changes have been documented. Last edit: commit `10672a6` (2026-12-16).
+track what changes have been documented. Last edit: commit `b091720` (2026-12-17).
 
 ## [Unreleased]
+
+## [0.2.86] - 2026-12-17
+
+### Fixed
+
+- SolaX parallel pairs: a slave that idles at night is live again. An Ultra slave at its
+  discharge cut-off goes to Idle Mode: it keeps answering Modbus, but its grid voltage and powers
+  stay flat for hours, so no heartbeat sensor moved. 0.2.85 took it for dead, counted its battery
+  empty and blocked every force charge, so the battery was not charged in the cheap night hours
+  and the slave never woke (Jakub's site, 2026-12-16). The integration's own poll health
+  (`communication_health`, solax_modbus 2026.11+, found in the entity registry because its entity
+  id is not built from the prefix) now counts as a heartbeat while it reads `Healthy`. The
+  integration also updates it after failed polls (`Degraded`, `Recovering`, `Offline`), so those
+  states do not count: a slave that stops answering is still not live after 120 s.
 
 ## [0.2.85] - 2026-12-16
 

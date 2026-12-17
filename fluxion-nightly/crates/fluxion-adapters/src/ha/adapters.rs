@@ -123,6 +123,20 @@ const HEARTBEAT_SUFFIXES: &[&str] = &[
     "battery_power_charge",
 ];
 
+/// Key of the integration's own poll health sensor (solax_modbus 2026.11+): HA updates it on
+/// every poll (its attributes carry poll times) even while every value of an idle unit stays
+/// flat, e.g. an Ultra slave in Idle Mode at its discharge cut-off at night. Its entity id is not
+/// built from the prefix, so it is found in the entity registry.
+const COMMUNICATION_HEALTH_KEY: &str = "communication_health";
+
+/// Whether a communication health state proves a working poll. Only `Healthy` does: the
+/// integration also updates the sensor after each failed poll (`Degraded`, `Recovering`, then
+/// `Offline` after five failures, and `Quarantined` can mask failing polls), so any other state
+/// would keep a unit that stopped answering live.
+fn health_proves_a_poll(state: &str) -> bool {
+    state == "Healthy"
+}
+
 /// Whether `entity_id` is a heartbeat sensor of `prefix` (`grid_voltage*` / `grid_frequency*`
 /// match per-phase variants too; the others match exactly)
 fn is_heartbeat_entity(prefix: &str, entity_id: &str) -> bool {
@@ -991,6 +1005,15 @@ impl HomeAssistantInverterAdapter {
                 .iter()
                 .position(|h| id.starts_with(&format!("sensor.{prefix}_{h}")))
         });
+        // The unit's poll health from the registry: live while it polls, even with flat values
+        if let Some(health) = self
+            .vpp_entities
+            .registry_entity(&self.client, prefix, COMMUNICATION_HEALTH_KEY, "sensor")
+            .await
+            && !found.contains(&health)
+        {
+            found.push(health);
+        }
         if found.is_empty() {
             warn!(
                 "⚠️ [ADAPTER] No heartbeat entity for {prefix} (sensor.{prefix}_{{{}}}): its state age is not checked",
@@ -1020,6 +1043,11 @@ impl HomeAssistantInverterAdapter {
             let Ok(state) = self.client.get_state(entity_id).await else {
                 continue;
             };
+            // The poll health counts only while it says the polls work
+            if entity_id.ends_with(COMMUNICATION_HEALTH_KEY) && !health_proves_a_poll(&state.state)
+            {
+                continue;
+            }
             let Ok(at) = DateTime::parse_from_rfc3339(&state.last_updated) else {
                 continue;
             };
@@ -3772,6 +3800,92 @@ mod tests {
                 "sensor.solax_80_pv_power_total".to_owned()
             ]
         );
+    }
+
+    /// Jakub's slave at night (2026-12-16): Idle Mode at its discharge cut-off, every value flat
+    /// for hours, so no suffix heartbeat moves. The integration's poll health (found in the
+    /// registry) still updates on every poll: the unit is live.
+    #[tokio::test]
+    async fn an_idle_unit_is_live_by_its_poll_health() {
+        let mut server = Server::new_async().await;
+        mock_entity(&mut server, "sensor.solax_80_battery_capacity", "55", 600).await;
+        for (entity, state) in [
+            ("sensor.solax_80_grid_import", "-300"),
+            ("sensor.solax_80_battery_power_charge", "1200"),
+            ("select.solax_80_charger_use_mode", "Self Use Mode"),
+        ] {
+            mock_state(&mut server, entity, state).await;
+        }
+        heartbeat_states(
+            &mut server,
+            &[
+                ("sensor.solax_80_pv_power_total", "0", 20_000),
+                (
+                    "sensor.solax_inverter_80_communication_health",
+                    "Healthy",
+                    10,
+                ),
+            ],
+        )
+        .await;
+        let adapter = plain_adapter(server.url());
+        adapter.vpp_entities.seed_registry(
+            "solax_80",
+            &[(
+                "communication_health",
+                "sensor.solax_inverter_80_communication_health",
+            )],
+        );
+        let state = adapter.read_state("solax_80").await.unwrap();
+        assert!((state.battery_soc - 55.0).abs() < 0.01);
+        assert!(
+            adapter.heartbeats.lock()["solax_80"]
+                .contains(&"sensor.solax_inverter_80_communication_health".to_owned())
+        );
+    }
+
+    /// The poll health proves nothing unless it reads Healthy: the integration updates it after
+    /// failed polls too, so a unit that stopped answering is not live
+    #[tokio::test]
+    async fn a_failing_poll_health_is_not_a_heartbeat() {
+        for health in [
+            "Offline",
+            "Degraded",
+            "Recovering",
+            "Quarantined",
+            "unavailable",
+        ] {
+            let mut server = Server::new_async().await;
+            mock_entity(&mut server, "sensor.solax_80_battery_capacity", "55", 600).await;
+            for (entity, state) in [
+                ("sensor.solax_80_grid_import", "-300"),
+                ("sensor.solax_80_battery_power_charge", "1200"),
+                ("select.solax_80_charger_use_mode", "Self Use Mode"),
+            ] {
+                mock_state(&mut server, entity, state).await;
+            }
+            heartbeat_states(
+                &mut server,
+                &[
+                    ("sensor.solax_80_pv_power_total", "0", 20_000),
+                    ("sensor.solax_inverter_80_communication_health", health, 10),
+                ],
+            )
+            .await;
+            let adapter = plain_adapter(server.url());
+            adapter.vpp_entities.seed_registry(
+                "solax_80",
+                &[(
+                    "communication_health",
+                    "sensor.solax_inverter_80_communication_health",
+                )],
+            );
+            let error = adapter.read_state("solax_80").await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("solax_80 not live"),
+                "{health}: {error:#}"
+            );
+        }
     }
 
     /// PR #647 R4-1: every heartbeat entity older than 125 s fails the read

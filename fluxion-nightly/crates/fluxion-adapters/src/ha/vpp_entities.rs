@@ -458,6 +458,15 @@ pub struct VppEntityCache {
     entries: Mutex<HashMap<String, Cached>>,
     /// Layout and source last logged per inverter (logged once, and again on a change)
     logged: Mutex<HashMap<String, (Layout, bool)>>,
+    /// Registry-only lookups per sensor prefix (any key of the inverter's config entry)
+    by_prefix: Mutex<HashMap<String, RegistryIds>>,
+}
+
+/// One registry-only lookup: the inverter's `key -> entity ids` (`None`: no anchor or no
+/// readable registry), and when it was read
+struct RegistryIds {
+    ids: Option<HashMap<String, Vec<String>>>,
+    at: Instant,
 }
 
 impl std::fmt::Debug for VppEntityCache {
@@ -480,6 +489,7 @@ impl VppEntityCache {
             registry_url,
             entries: Mutex::new(HashMap::new()),
             logged: Mutex::new(HashMap::new()),
+            by_prefix: Mutex::new(HashMap::new()),
         }
     }
 
@@ -497,6 +507,80 @@ impl VppEntityCache {
             .lock()
             .get(&cache_key(sensor_prefix, control_prefix))
             .map(|c| c.entities.clone())
+    }
+
+    /// The registry's entity id of `key` in `domain` for the inverter with sensor prefix
+    /// `prefix` (registry only, no state read; read again after `RESOLVED_TTL`, or after
+    /// `UNSURE_TTL` when it had no answer). `None` without a registry, an anchor or that key.
+    pub async fn registry_entity(
+        &self,
+        client: &HomeAssistantClient,
+        prefix: &str,
+        key: &str,
+        domain: &str,
+    ) -> Option<String> {
+        let fresh = |r: &RegistryIds| {
+            let ttl = if r.ids.is_some() {
+                RESOLVED_TTL
+            } else {
+                UNSURE_TTL
+            };
+            r.at.elapsed() < ttl
+        };
+        let cached = self
+            .by_prefix
+            .lock()
+            .get(prefix)
+            .filter(|r| fresh(r))
+            .map(|r| r.ids.clone());
+        let ids = match cached {
+            Some(ids) => ids,
+            None => {
+                let ids = match &self.registry_url {
+                    None => None,
+                    Some(url) => match read_registry(url, client.token()).await {
+                        Ok(registry) => {
+                            scope_registry(&registry, prefix, prefix).map(|(_, _, ids)| ids)
+                        }
+                        Err(e) => {
+                            debug!("Entity registry unreadable for {prefix}: {e}");
+                            None
+                        }
+                    },
+                };
+                self.by_prefix.lock().insert(
+                    prefix.to_owned(),
+                    RegistryIds {
+                        ids: ids.clone(),
+                        at: Instant::now(),
+                    },
+                );
+                ids
+            }
+        }?;
+        let dotted = format!("{domain}.");
+        ids.get(key)?
+            .iter()
+            .find(|id| id.starts_with(&dotted))
+            .cloned()
+    }
+
+    /// Test seam: the registry lookup of `prefix` answers these `key -> entity ids`
+    #[cfg(test)]
+    pub fn seed_registry(&self, prefix: &str, ids: &[(&str, &str)]) {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for (key, id) in ids {
+            map.entry((*key).to_owned())
+                .or_default()
+                .push((*id).to_owned());
+        }
+        self.by_prefix.lock().insert(
+            prefix.to_owned(),
+            RegistryIds {
+                ids: Some(map),
+                at: Instant::now(),
+            },
+        );
     }
 
     /// Forget an inverter's entities: the next use resolves them again (an entity went
