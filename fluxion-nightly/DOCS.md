@@ -382,7 +382,13 @@ Home Assistant shows the same in `sensor.fluxion_control_path` (refreshed every 
 changes, else every 15 min): state `direct_vpp`, `eeprom` or `off` (mode control off, or the
 startup check still deciding), with the attributes `path_description`, `vpp_modes` (`mode_8` or
 `modes_1_7`), `no_mode8`, `reason` (when not direct VPP), `eeprom_writes_24h`,
-`eeprom_writes_total`, `last_eeprom_write` and `last_vpp_write`. An EEPROM write is every work
+`eeprom_writes_total`, `last_eeprom_write`, `last_vpp_write`, `inverters_live` and
+`inverters_not_live_since`. `inverters_live` is `true` when the latest state read of every
+configured inverter worked, parallel units included, `false` when any failed or a parallel
+unit's SOC did not read (inverter or slave dead, Modbus dongle unplugged,
+integration offline: FluxION cannot control the site) and `null` before the first read;
+`inverters_not_live_since` is the time (UTC) of the first failed read of the current run of
+failures, `null` while live. An EEPROM write is every work
 mode, manual mode, charger use mode, Back Up minimum SOC, export limit or HotStandBy write the
 add-on sends, including the basic work mode switch on direct VPP; the counts are kept in
 `/data/eeprom_writes.json` across restarts. The FluxION fleet reporter sends them to the fleet
@@ -399,6 +405,62 @@ read, connection or unlock error is retried every 10 s, with no VPP command mean
 is still not verified 120 s after the first check (e.g. the read-back stays unavailable), the
 EEPROM mode writes take over for the rest of the run (ERROR); a kill switch turned on meanwhile
 gets its mode 0 first, and if the check passes in time, its mode 0 and default mode follow then.
+
+#### Option: `control.main_breaker_a`
+
+Rated current (A) of the site's **three-phase** main breaker, e.g. `50`. Default: `0` (not set).
+
+Under direct VPP the inverter charges with the exact power it is told and ignores its own
+`main_breaker_current_limit` (the firmware applies it only outside remote control). A Force Charge
+on top of car charging can then trip the breaker (Jakub's site, 2026-12-22: 30 kW charge plus
+30 kW of cars, 60 kW on a 3×50 A breaker). FluxION therefore keeps every direct VPP charge push
+under the breaker itself, from the grid meter.
+
+**Which limit applies** (first that is there):
+
+1. `control.main_breaker_a`, when above 0 (an override, INFO in the log);
+2. the inverter's own setting `number.<control prefix>_main_breaker_current_limit`, when it reads
+   (WARN in the log naming it, once and whenever it changes). Once read, the value stays in use
+   while the entity does not read, so the protection is not dropped in the middle of a charge.
+   Set the right breaker on the inverter and this is the only knob;
+3. neither: no limit. A Force Charge then WARNs once that it pushes its power open loop.
+
+**How the charge is limited:**
+
+- The limit is 3 × breaker A × 220 V on every site, with no derating and no measured voltages:
+  50 A is 11 kW per phase, 33 kW in total; 32 A is 7.04 kW per phase, 21.1 kW in total. The phase
+  with the least room decides (`sensor.<prefix>_measured_power_l1` to `_l3`, the meter on the master); a phase never
+  counts for less than a third of `sensor.<prefix>_grid_import`, which is all that is used when the
+  phase sensors do not read.
+- A Force Charge (mode 8, or mode 4 on an inverter without mode 8) starts at 3 kW and is held for
+  2 minutes, because a parallel slave joins up to 90 s after its master. Then it rises by up to
+  3 kW every 45 s, to at most `max_battery_charge_rate_kw`.
+- The battery charge of an export curtailment (mode 8 at negative prices) is expected to come from
+  PV: it is sent as planned and only cut when the meter goes over the limit (a cloud while a car
+  charges), then raised back in the same steps. Its PV limit falls with it, so nothing is exported.
+- Over the limit the charge is cut at once by the whole excess, down to 0, and the cut is written
+  at once (not held by the 20 s gap between VPP writes). If the meter still reads over 30 s later,
+  it is cut again.
+- When the import does not read, or the last good state read is older than 30 s (six failed reads
+  in a row), no charge is pushed (WARN); when it reads again, a Force Charge starts low again.
+
+**Reaction time.** FluxION reads Home Assistant every 5 s, but Home Assistant has only what
+solax_modbus last polled: the meter powers are in its fast scan group, `scan_interval_fast`
+(15 s unless changed). From a car starting to the cut, the worst case is one poll (15 s) + one read
+(5 s) + the write and the inverter's ramp (about 5 s): about 25 s; on average about half. If a
+parallel slave follows a lower push as late as it joins a charge, the master's half comes down at
+once and the second cut follows 30 s later: about 60 s in the worst case. A 3×50 A breaker carried
+1.75 times its rating for 7 minutes before it tripped on 2026-12-22. To react faster, lower
+`scan_interval_fast` of the SolaX entry (Settings → Devices & services → SolaX Inverter Modbus →
+Configure), e.g. to 5 s, if the inverter link copes; FluxION cannot read the meter faster than the
+integration polls it.
+
+It limits only the battery. Cars and the house alone can still overload the breaker. The planner
+does not know the limit and still plans with `max_battery_charge_rate_kw`, so a night with cars
+charging may end at a lower SOC than planned. The option has no effect on the EEPROM mode writes.
+There the inverter has its own `main_breaker_current_limit`, but do not rely on it: on an X3-Ultra
+pair set to 50 A, a Force Charge started by hand drew 45.7 kW within a few seconds (2026-12-23,
+ended after 7 s, so whether it would have settled is not known).
 
 A non-zero VPP mode left by an earlier run (e.g. a crash) is ended with one mode 0 before the
 first plan.

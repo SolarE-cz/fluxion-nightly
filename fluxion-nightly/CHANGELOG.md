@@ -10,6 +10,40 @@ track what changes have been documented. Last edit: commit `b091720` (2026-12-17
 
 ## [Unreleased]
 
+## [0.2.87] - 2026-12-23
+
+### Added
+
+- `sensor.fluxion_control_path` reports whether the inverters can be read: `inverters_live`
+  (`true`, `false`, or `null` before the first read) and `inverters_not_live_since` (time of the
+  first failed read of the current run of failures). A parallel unit (Ultra slave) whose SOC does
+  not read counts as not live, though the master read still succeeds. The fleet CRM can tell a running add-on that
+  cannot reach its inverters from a healthy one. Reporting only; no control change.
+
+- Main breaker protection for direct VPP charge pushes. The inverter ignores its own
+  `main_breaker_current_limit` under a direct VPP command, so a 30 kW Force Charge on top of car
+  charging drew 60 kW and tripped a 3×50 A breaker (Jakub's site, 2026-12-22). Every direct VPP
+  charge push (Force Charge on mode 8 or mode 4, and the battery charge of an export curtailment) now
+  follows the free capacity at the grid meter, per phase, under 3 × breaker A × 220 V (50 A: 33 kW,
+  32 A: 21.1 kW): a Force Charge starts at 3 kW, rises in steps and is cut at once over it; a
+  curtailment charge is only cut; without a grid reading nothing is charged. The limit is
+  `control.main_breaker_a` when set (new option, an override), else the inverter's own
+  `number.<prefix>_main_breaker_current_limit` (WARN naming it), else none (WARN on a Force
+  Charge). The closed loop was contributed by Jakub Havlíček.
+
+### Fixed
+
+- Direct VPP without a house load reading: the load balance took SolaX's grid power (read from
+  `grid_import`, positive = import) as export, so the house load came out too low by twice the
+  import (0 W during a night charge). It now uses the import and export sensors: PV − battery +
+  import − export. Used by curtailment, the discharge export clamp and Feed-in.
+- Parallel pairs (`pv_extra_prefixes` or `battery_extra_prefixes`): the house load counts what the
+  other units put out. solax_modbus's `house_load` is the master's own inverter power less the
+  meter, so while a pair charged it was too high by the slave's charge (about 15 kW on Jakub's
+  Ultra pair) and in sun too low by the slave's PV. It is now the sensor plus each unit's PV less
+  its battery charge (read-only). A site whose `house_load` is already the system total (an
+  `external_house_load` override in solax_modbus) would be counted twice: none is known.
+
 ## [0.2.86] - 2026-12-17
 
 ### Fixed

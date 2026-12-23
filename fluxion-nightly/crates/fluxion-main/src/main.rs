@@ -514,6 +514,12 @@ fn initialize_and_run() -> Result<()> {
         .with_battery_soc_weights(battery_soc_weights)
         .with_soc_always_uncertain(soc_always_uncertain)
         .with_vpp_entities(vpp_entities)
+        // Main breaker protection: the meter phases and the inverter's own breaker setting are
+        // read whenever a direct VPP charge push can run, or a limit is configured
+        .with_grid_phases(
+            config.control.main_breaker_a.is_some_and(|a| a > 0)
+                || (config.control.vpp_direct_enabled && config.control.mode_control_enabled),
+        )
         // The VPP read-back is read whenever direct VPP may run (the path can switch to it)
         .with_vpp_direct(config.control.vpp_direct_enabled && config.control.mode_control_enabled);
     // Shared with the pre-wake system, so both use one awaken rate limit

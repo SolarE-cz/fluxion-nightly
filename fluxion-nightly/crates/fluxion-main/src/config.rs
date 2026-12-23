@@ -312,6 +312,13 @@ pub struct ControlConfig {
     #[serde(default)]
     pub export_limit_hard_cap_w: Option<u32>,
 
+    /// Rated current (A) of the site's three-phase main breaker: a direct VPP charge push takes
+    /// only what the grid meter leaves free below 3 × A × 220 V, per phase, and stops when the import
+    /// does not read. Unset or 0: the inverter's own `main_breaker_current_limit` when it reads,
+    /// else no limit (the inverter ignores its own setting under direct VPP). Default: None
+    #[serde(default)]
+    pub main_breaker_a: Option<u32>,
+
     /// Export limit (W) while curtailed. Default: 0
     #[serde(default = "default_export_limit_min_w")]
     pub export_limit_min_w: u32,
@@ -1714,6 +1721,7 @@ impl Default for AppConfig {
                 export_curtailment_enabled: default_export_curtailment_enabled(),
                 export_curtail_at_or_below_czk: default_export_curtail_at_or_below_czk(),
                 export_limit_hard_cap_w: None,
+                main_breaker_a: None,
                 export_limit_min_w: default_export_limit_min_w(),
                 force_discharge_enabled: false,
                 hold_pv_to_battery: false,
@@ -2517,6 +2525,7 @@ impl From<AppConfig> for fluxion_core::SystemConfig {
                 export_curtailment_enabled: app_config.control.export_curtailment_enabled,
                 export_curtail_at_or_below_czk: app_config.control.export_curtail_at_or_below_czk,
                 export_limit_hard_cap_w: app_config.control.export_limit_hard_cap_w,
+                main_breaker_a: app_config.control.main_breaker_a,
                 export_limit_min_w: app_config.control.export_limit_min_w,
                 force_discharge_enabled: app_config.control.force_discharge_enabled,
                 hold_pv_to_battery: app_config.control.hold_pv_to_battery,

@@ -35,6 +35,7 @@ options:
     force_discharge_hours: 2
     hold_pv_to_battery: false
     hot_standby_entity: ''
+    main_breaker_a: 0
     max_battery_charge_rate_kw: 5.0
     max_battery_soc: 100
     min_battery_soc: 10
@@ -256,6 +257,7 @@ schema:
     force_discharge_hours: int(0,24)?
     hold_pv_to_battery: bool?
     hot_standby_entity: str?
+    main_breaker_a: int(0,250)?
     max_battery_charge_rate_kw: float(0,)?
     max_battery_soc: float(0,100)?
     maximum_export_power_w: int(0,)
@@ -518,4 +520,4 @@ schema:
 slug: fluxion-nightly
 startup: application
 url: https://github.com/SolarE-cz/fluxion-nightly
-version: 0.2.86
+version: 0.2.87

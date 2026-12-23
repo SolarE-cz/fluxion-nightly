@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
+use crate::breaker_limit::{BreakerLimiter, MAX_READ_AGE_SECS, headroom_w};
 use crate::components::{BatteryStatus, CurrentMode, Inverter, InverterCommand, RawInverterState};
 use crate::continuous_systems::{LeversStartup, lever_startup_wait};
 use crate::debug::DebugModeConfig;
@@ -153,6 +154,14 @@ impl VppCommand {
         }
     }
 
+    /// Exact battery power of the command (W, negative = charge), 0 without a push
+    fn push_w(&self) -> i32 {
+        match *self {
+            Self::Push { push_w } | Self::PvAndBattery { push_w, .. } => push_w,
+            _ => 0,
+        }
+    }
+
     /// Battery is pushed to charge (grid may top up): the charge run checks apply.
     #[must_use]
     pub fn charges(&self) -> bool {
@@ -175,6 +184,40 @@ impl VppCommand {
             *self,
             Self::Push { push_w } | Self::PvAndBattery { push_w, .. } if push_w > 0
         )
+    }
+
+    /// The same command with at most `charge_w` of battery charge. A PV limit that covers the
+    /// charge (curtailment) falls with it, an uncapped one stays.
+    fn with_charge_at_most(self, charge_w: i32) -> Self {
+        let capped = |push_w: i32| push_w.max(-charge_w.max(0));
+        match self {
+            Self::Push { push_w } if push_w < 0 => Self::Push {
+                push_w: capped(push_w),
+            },
+            Self::PvAndBattery { pv_limit_w, push_w } if push_w < 0 => {
+                let reduced_by = capped(push_w) - push_w;
+                Self::PvAndBattery {
+                    pv_limit_w: if pv_limit_w == PV_UNCAPPED_W {
+                        pv_limit_w
+                    } else {
+                        pv_limit_w.saturating_sub(reduced_by as u32)
+                    },
+                    push_w: capped(push_w),
+                }
+            }
+            command => command,
+        }
+    }
+
+    /// Same mode, and a charge push lower than under `prev` (less grid import)
+    fn lowers_charge_from(&self, prev: &Self) -> bool {
+        match (*self, *prev) {
+            (Self::Push { push_w: a }, Self::Push { push_w: b })
+            | (Self::PvAndBattery { push_w: a, .. }, Self::PvAndBattery { push_w: b, .. }) => {
+                b < 0 && a > b
+            }
+            _ => false,
+        }
     }
 
     fn lowers_export_from(&self, prev: &Self) -> bool {
@@ -978,6 +1021,10 @@ pub enum VppNote {
     DischargeUnclamped,
     /// No mode 8 on the inverter: a curtailment that needs it runs on the export limit
     NoMode8ExportLimit,
+    /// `control.main_breaker_a` is set but the grid import does not read: no charge push
+    BreakerImportUnknown,
+    /// A direct VPP Force Charge without `control.main_breaker_a`: open loop (WARN once)
+    BreakerLimitUnset,
 }
 
 /// The command for a FluxION mode on a basic work mode (brief design §2).
@@ -1163,6 +1210,8 @@ pub struct VppLink {
     kill_start_pending: Option<DateTime<Utc>>,
     /// Force Discharge and Feed-in outside curtailment (R6)
     export: ExportMemory,
+    /// Force charge under the main breaker (`control.main_breaker_a`)
+    breaker: BreakerLimiter,
     /// The target set type check (R4-3, R5-2) is queued and awaited
     target_check_pending: bool,
     /// A failed (transient) target set type check is retried at (R5-6)
@@ -1196,9 +1245,13 @@ impl VppLink {
         }
         // A command that only lowers export (lower PV limit or push, same mode) is not held by
         // the gap: export must not stay above the cap (R5-3)
-        // Nor is one that ends a battery discharge (e.g. curtailment after a forced discharge)
+        // Nor is one that ends a battery discharge (e.g. curtailment after a forced discharge),
+        // nor a lower charge push on the same mode (the main breaker guard's cut: grid import
+        // must come down at once)
         let lowers_export = prev.materially_differs(target)
-            && (target.lowers_export_from(&prev) || (prev.discharges() && !target.discharges()));
+            && (target.lowers_export_from(&prev)
+                || (prev.discharges() && !target.discharges())
+                || target.lowers_charge_from(&prev));
         if !gap_passed && !lowers_export {
             return false;
         }
@@ -1601,6 +1654,52 @@ pub struct VppState {
     /// Inverters whose forced mode is replaced by the basic mode on an estimated SOC (WARN
     /// logged on entry)
     uncertain_stop: BTreeSet<String>,
+    /// Main breaker limit in use per inverter (logged on change)
+    breaker: BTreeMap<String, BreakerSource>,
+}
+
+/// Where the main breaker limit of an inverter comes from (precedence in this order)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BreakerSource {
+    /// `control.main_breaker_a` > 0
+    Config(f32),
+    /// The inverter's own `main_breaker_current_limit`, last read this run
+    Inverter(f32),
+}
+
+/// The main breaker limit (A) of one inverter: `control.main_breaker_a` when > 0, else the
+/// inverter's own `main_breaker_current_limit` when it reads. An inverter value once read stays
+/// in use while the entity does not read (the protection is not dropped mid-charge). Logged when
+/// the limit or its source changes (WARN for the inverter's setting, as the owner's knob).
+fn breaker_limit_a(
+    configured_a: Option<u32>,
+    inverter_a: Option<f32>,
+    known: &mut BTreeMap<String, BreakerSource>,
+    id: &str,
+) -> Option<f32> {
+    let source = match (configured_a.filter(|a| *a > 0), inverter_a) {
+        (Some(a), _) => BreakerSource::Config(a as f32),
+        (None, Some(a)) if a.is_finite() && a > 0.0 => BreakerSource::Inverter(a),
+        (None, _) => match known.get(id) {
+            Some(BreakerSource::Inverter(a)) => BreakerSource::Inverter(*a),
+            _ => return None,
+        },
+    };
+    if known.insert(id.to_owned(), source) != Some(source) {
+        match source {
+            BreakerSource::Config(a) => info!(
+                "Direct VPP of {}: main breaker limit {} A from control.main_breaker_a",
+                id, a
+            ),
+            BreakerSource::Inverter(a) => warn!(
+                "⚠️ Direct VPP of {}: main breaker limit {} A from the inverter's main_breaker_current_limit (control.main_breaker_a unset): charge pushes stay under it",
+                id, a
+            ),
+        }
+    }
+    Some(match source {
+        BreakerSource::Config(a) | BreakerSource::Inverter(a) => a,
+    })
 }
 
 fn send(
@@ -1732,13 +1831,23 @@ fn inputs_of(
     VppInputs {
         soc: battery.map(|b| f32::from(b.soc_percent)),
         pv_w: fresh.map(|r| r.state.pv_power_w),
-        // House load from its sensor; else the balance PV − battery charge − export, with the
-        // batteries of the parallel units (PV is already the site's)
+        // House load from its sensor; else the balance PV − battery charge + import − export,
+        // with the batteries of the parallel units (PV is already the site's). The grid comes
+        // from the import and export sensors: SolaX's `grid_power_w` is `grid_import` (positive
+        // = import), not the signed export the trait documents
         load_w: fresh.map(|r| {
             r.state.house_load_w.unwrap_or_else(|| {
                 let battery_w =
                     r.state.battery_power_w + r.state.extra_battery_power_w.unwrap_or_default();
-                (r.state.pv_power_w - battery_w - r.state.grid_power_w).max(0.0)
+                let import_w = r
+                    .state
+                    .grid_import_w
+                    .unwrap_or((-r.state.grid_power_w).max(0.0));
+                let export_w = r
+                    .state
+                    .grid_export_w
+                    .unwrap_or(r.state.grid_power_w.max(0.0));
+                (r.state.pv_power_w - battery_w + import_w - export_w).max(0.0)
             })
         }),
     }
@@ -2303,6 +2412,7 @@ pub fn vpp_direct_system(
                     "Direct VPP: discharge without PV or house load for {}: push 0 (no export clamp)",
                     id
                 ),
+                VppNote::BreakerImportUnknown | VppNote::BreakerLimitUnset => {}
                 VppNote::NoMode8ExportLimit => info!(
                     "Direct VPP: no mode 8 on this inverter ({}): export curtailment that needs it uses the export limit, the battery runs on modes 4/7",
                     id
@@ -2328,6 +2438,70 @@ pub fn vpp_direct_system(
                 VppCommand::ChargeOnly
             }
             command => command,
+        };
+
+        // Main breaker: an exact charge push ignores the inverter's own breaker limit, so it gets
+        // only what the meter leaves free. Every charge push is guarded, whatever produced it
+        // (Force Charge on mode 8 or mode 4, curtailment's mode 8 charge, which the grid tops up
+        // when PV falls short); a Force Charge starts low, a curtailment charge is cut only.
+        // After a fall-back (mode 0 is sent instead) the next charge starts anew.
+        let breaker_a = breaker_limit_a(
+            control.main_breaker_a,
+            raw.and_then(|r| r.state.main_breaker_limit_a),
+            &mut state.breaker,
+            id,
+        );
+        if breaker_a.is_none()
+            && mode == InverterOperationMode::ForceCharge
+            && command.grid_charges()
+            && state.notes.insert((id.clone(), VppNote::BreakerLimitUnset))
+        {
+            warn!(
+                "⚠️ Direct VPP Force Charge of {} pushes {} W open loop: no main breaker limit (control.main_breaker_a unset, the inverter's main_breaker_current_limit does not read), and the inverter does not apply its own limit under direct VPP",
+                id,
+                -command.push_w()
+            );
+        }
+        let command = match breaker_a {
+            Some(breaker_a) if command.charges() && !link.failed => {
+                // Only a fresh read counts: a failed state read leaves the last one standing
+                let headroom = raw
+                    .filter(|r| now - r.last_updated <= Duration::seconds(MAX_READ_AGE_SECS))
+                    .and_then(|r| {
+                        headroom_w(
+                            breaker_a,
+                            r.state.grid_import_w,
+                            r.state.grid_phase_import_w,
+                        )
+                    });
+                let note = (id.clone(), VppNote::BreakerImportUnknown);
+                if headroom.is_none() {
+                    if state.notes.insert(note) {
+                        warn!(
+                            "⚠️ Direct VPP of {}: main breaker protection is on but the grid import does not read (or is older than {} s) - no battery charge push until it does",
+                            id, MAX_READ_AGE_SECS
+                        );
+                    }
+                } else if state.notes.remove(&note) {
+                    info!(
+                        "Direct VPP of {}: the grid import reads again - the charge starts low",
+                        id
+                    );
+                }
+                let wanted_w = -command.push_w();
+                let allowed_w = link.breaker.step(
+                    wanted_w,
+                    headroom,
+                    read_at.unwrap_or(now),
+                    now,
+                    mode == InverterOperationMode::ForceCharge,
+                );
+                command.with_charge_at_most(allowed_w)
+            }
+            _ => {
+                link.breaker.reset();
+                command
+            }
         };
 
         if debug.enabled {
@@ -2966,6 +3140,19 @@ mod tests {
         // A small push change waits for the keep-alive, a material one does not
         assert!(!link.due(&VppCommand::Push { push_w: -7900 }, t(30)));
         assert!(link.due(&VppCommand::Push { push_w: -7000 }, t(30)));
+        // A lower charge on the same mode (the main breaker cut) is not held by the gap (a
+        // higher one is not either: it lowers export)
+        let mut charging = VppLink::default();
+        charging.sent(charge, t(0));
+        assert!(charging.due(&VppCommand::Push { push_w: -3000 }, t(1)));
+        assert!(!charging.due(&VppCommand::ChargeOnly, t(1)));
+        let mode8 = |push_w| VppCommand::PvAndBattery {
+            pv_limit_w: PV_UNCAPPED_W,
+            push_w,
+        };
+        charging.sent(mode8(-8000), t(0));
+        assert!(charging.due(&mode8(-3000), t(1)));
+        assert!(!charging.due(&mode8(-8100), t(1)));
         // The end of a discharge is never held: curtailment after a forced discharge push
         let mut discharging = VppLink::default();
         discharging.sent(VppCommand::Push { push_w: 8000 }, t(0));
@@ -2993,6 +3180,67 @@ mod tests {
         }
         assert!(sends.windows(2).all(|w| w[1] - w[0] <= KEEPALIVE_SECS));
         const { assert!(KEEPALIVE_SECS < MODE8_DURATION_S as i64) };
+    }
+
+    /// Without a house load sensor the load is the balance PV − battery + import − export, from
+    /// the import and export sensors (SolaX reads `grid_power_w` from `grid_import`, positive =
+    /// import, so it must not be taken as export)
+    #[test]
+    fn load_balance_counts_the_import_as_load() {
+        let now = Utc::now();
+        let raw = |grid_power_w, import, export| RawInverterState {
+            state: crate::traits::GenericInverterState {
+                pv_power_w: 0.0,
+                battery_power_w: 15_000.0,
+                extra_battery_power_w: Some(15_000.0),
+                grid_power_w,
+                grid_import_w: import,
+                grid_export_w: export,
+                house_load_w: None,
+                ..Default::default()
+            },
+            last_updated: now,
+        };
+        // Night force charge of a pair (2 × 15 kW) with 30 kW of cars: 60 kW import
+        let load = |r: RawInverterState| inputs_of(None, Some(&r), now).load_w;
+        assert_eq!(
+            load(raw(60_000.0, Some(60_000.0), Some(0.0))),
+            Some(30_000.0)
+        );
+        // Daytime: 12 kW PV, 2 kW into the battery, 3 kW exported: 7 kW house
+        let mut day = raw(0.0, Some(0.0), Some(3000.0));
+        day.state.pv_power_w = 12_000.0;
+        day.state.battery_power_w = 2000.0;
+        day.state.extra_battery_power_w = None;
+        assert_eq!(load(day), Some(7000.0));
+        // Without the import/export sensors the signed grid power of the trait (+ export)
+        let mut signed = raw(-60_000.0, None, None);
+        signed.state.grid_power_w = -60_000.0;
+        assert_eq!(load(signed), Some(30_000.0));
+    }
+
+    /// `control.main_breaker_a` > 0 wins; else the inverter's own setting, kept while it does
+    /// not read; neither: no limit
+    #[test]
+    fn main_breaker_limit_precedence() {
+        let mut known = BTreeMap::new();
+        assert_eq!(breaker_limit_a(None, None, &mut known, "a"), None);
+        assert_eq!(breaker_limit_a(Some(0), None, &mut known, "a"), None);
+        assert_eq!(
+            breaker_limit_a(Some(0), Some(63.0), &mut known, "a"),
+            Some(63.0)
+        );
+        assert_eq!(breaker_limit_a(None, None, &mut known, "a"), Some(63.0));
+        assert_eq!(
+            breaker_limit_a(None, Some(f32::NAN), &mut known, "a"),
+            Some(63.0)
+        );
+        assert_eq!(
+            breaker_limit_a(Some(50), Some(63.0), &mut known, "a"),
+            Some(50.0)
+        );
+        // Per inverter
+        assert_eq!(breaker_limit_a(None, None, &mut known, "b"), None);
     }
 
     #[test]
@@ -3871,6 +4119,190 @@ mod ecs_tests {
                 site.world.resource::<VppLive>().is_live(),
                 mode != M::SelfUse
             );
+        }
+    }
+
+    /// Main breaker (50 A): a curtailment charge (mode 8, 10 kW PV, 1 kW house, push −8 kW) is
+    /// sent as wanted; when the grid tops it up over the limit (a cloud and a car) it is cut at
+    /// once, inside the write gap, with its PV limit; it is not ramped like a force charge
+    #[tokio::test]
+    async fn curtailment_charge_is_cut_over_the_main_breaker() {
+        fn read(site: &mut Site, pv_w: f32, import_w: f32, at: DateTime<Utc>) {
+            site.set_plant(pv_w, 1000.0, 8, at);
+            let mut q = site.world.query::<&mut RawInverterState>();
+            for mut raw in q.iter_mut(&mut site.world) {
+                raw.state.grid_import_w = Some(import_w);
+            }
+            site.world.insert_resource(VppClock(at));
+        }
+        let mut site = new_site(M::SelfUse, true, -1.0);
+        site.control().main_breaker_a = Some(50);
+        let t0 = Utc::now();
+        read(&mut site, 10_000.0, 0.0, t0);
+        assert_eq!(
+            vpp_sent(&site.run().await),
+            vec![VppCommand::PvAndBattery {
+                pv_limit_w: 9000,
+                push_w: -8000
+            }]
+        );
+        // 5 s later the meter reads 38 kW: 5 000 W over 33 000 W, cut at once
+        read(&mut site, 10_000.0, 38_000.0, t0 + Duration::seconds(5));
+        assert_eq!(
+            vpp_sent(&site.run().await),
+            vec![VppCommand::PvAndBattery {
+                pv_limit_w: 4000,
+                push_w: -3000
+            }]
+        );
+    }
+
+    /// `control.main_breaker_a` unset: the inverter's own `main_breaker_current_limit` (50 A)
+    /// limits the force charge
+    #[tokio::test]
+    async fn the_inverter_breaker_setting_applies_when_the_option_is_unset() {
+        let mut site = new_site(M::ForceCharge, true, 2.0);
+        let t0 = Utc::now();
+        site.set_plant(2000.0, 1000.0, 0, t0);
+        let mut q = site.world.query::<&mut RawInverterState>();
+        for mut raw in q.iter_mut(&mut site.world) {
+            raw.state.grid_import_w = Some(1000.0);
+            raw.state.main_breaker_limit_a = Some(50.0);
+        }
+        site.world.insert_resource(VppClock(t0));
+        assert_eq!(
+            vpp_sent(&site.run().await),
+            vec![VppCommand::PvAndBattery {
+                pv_limit_w: PV_UNCAPPED_W,
+                push_w: -3000
+            }]
+        );
+    }
+
+    /// Main breaker: when the state reads fail (the last good read is older than 30 s) no charge
+    /// is pushed, though the import of that read was fine
+    #[tokio::test]
+    async fn an_old_read_stops_the_charge_under_the_main_breaker() {
+        let mut site = new_site(M::ForceCharge, true, 2.0);
+        site.control().main_breaker_a = Some(50);
+        let t0 = Utc::now();
+        site.set_plant(2000.0, 1000.0, 8, t0);
+        let mut q = site.world.query::<&mut RawInverterState>();
+        for mut raw in q.iter_mut(&mut site.world) {
+            raw.state.grid_import_w = Some(1000.0);
+        }
+        let charge = |push_w| VppCommand::PvAndBattery {
+            pv_limit_w: PV_UNCAPPED_W,
+            push_w,
+        };
+        site.world.insert_resource(VppClock(t0));
+        assert_eq!(vpp_sent(&site.run().await), vec![charge(-3000)]);
+        site.world
+            .insert_resource(VppClock(t0 + Duration::seconds(MAX_READ_AGE_SECS + 1)));
+        assert_eq!(vpp_sent(&site.run().await), vec![charge(0)]);
+    }
+
+    /// Main breaker on an inverter without mode 8: the mode 4 force charge is guarded too
+    #[tokio::test]
+    async fn mode4_force_charge_stays_under_the_main_breaker() {
+        let mut site = new_site(M::ForceCharge, true, 2.0);
+        site.control().vpp_no_mode8 = vec!["solax".to_owned()];
+        site.control().main_breaker_a = Some(50);
+        let t0 = Utc::now();
+        site.set_plant(2000.0, 1000.0, 0, t0);
+        let mut q = site.world.query::<&mut RawInverterState>();
+        for mut raw in q.iter_mut(&mut site.world) {
+            raw.state.grid_import_w = Some(1000.0);
+        }
+        site.world.insert_resource(VppClock(t0));
+        assert_eq!(
+            vpp_sent(&site.run().await),
+            vec![VppCommand::Push { push_w: -3000 }]
+        );
+    }
+
+    /// Main breaker (50 A) with cars and house at 30 kW: the force charge starts low, is held at
+    /// what the meter leaves free, stops while the import does not read, and never goes back to the
+    /// configured full power
+    #[tokio::test]
+    async fn force_charge_stays_under_the_main_breaker() {
+        fn set_import(site: &mut Site, import: Option<f32>, at: DateTime<Utc>) {
+            let mut q = site.world.query::<&mut RawInverterState>();
+            for mut raw in q.iter_mut(&mut site.world) {
+                raw.state.grid_import_w = import;
+                raw.state.vpp_mode = Some(8);
+                raw.last_updated = at;
+            }
+            site.world.insert_resource(VppClock(at));
+        }
+        let charge = |push_w| VppCommand::PvAndBattery {
+            pv_limit_w: PV_UNCAPPED_W,
+            push_w,
+        };
+        let t0 = Utc::now();
+        let at = |secs| t0 + Duration::seconds(secs);
+        let mut site = new_site(M::ForceCharge, true, 2.0);
+        site.control().main_breaker_a = Some(50);
+
+        // 50 A × 220 V × 3 = 33 000 W: 3 kW to start with a quiet house
+        set_import(&mut site, Some(2000.0), at(0));
+        assert_eq!(vpp_sent(&site.run().await), vec![charge(-3000)]);
+        // After the hold one step up, limited by max_battery_charge_rate_kw (8 kW) in the end
+        set_import(&mut site, Some(5000.0), at(121));
+        assert_eq!(vpp_sent(&site.run().await), vec![charge(-6000)]);
+        set_import(&mut site, Some(8000.0), at(170));
+        assert_eq!(vpp_sent(&site.run().await), vec![charge(-8000)]);
+        // The cars start: cut by the whole excess (38 000 − 33 000 W)
+        set_import(&mut site, Some(38_000.0), at(200));
+        assert_eq!(vpp_sent(&site.run().await), vec![charge(-3000)]);
+        // One phase over is enough
+        set_import(&mut site, Some(25_000.0), at(240));
+        let mut q = site.world.query::<&mut RawInverterState>();
+        for mut raw in q.iter_mut(&mut site.world) {
+            raw.state.grid_phase_import_w = Some([11_450.0, 7000.0, 7200.0]);
+        }
+        assert_eq!(vpp_sent(&site.run().await), vec![charge(-1600)]);
+        // Import unknown: battery idle
+        set_import(&mut site, None, at(270));
+        assert_eq!(vpp_sent(&site.run().await), vec![charge(0)]);
+    }
+
+    /// The breaker limit off (default) or another plan mode: commands as before
+    #[tokio::test]
+    async fn main_breaker_changes_only_force_charge() {
+        for mode in PLAN_MODES {
+            let mut off = new_site(mode, true, 2.0);
+            let expected = off.run().await;
+            let mut on = new_site(mode, true, 2.0);
+            on.control().main_breaker_a = Some(if mode == M::ForceCharge { 0 } else { 50 });
+            assert_eq!(on.run().await, expected, "{mode:?}");
+        }
+    }
+
+    /// A curtailed force charge: its PV limit falls with the charge, so nothing is exported
+    #[test]
+    fn a_reduced_charge_takes_its_pv_limit_down() {
+        let command = VppCommand::PvAndBattery {
+            pv_limit_w: 9000,
+            push_w: -8000,
+        };
+        assert_eq!(
+            command.with_charge_at_most(3000),
+            VppCommand::PvAndBattery {
+                pv_limit_w: 4000,
+                push_w: -3000,
+            }
+        );
+        assert_eq!(
+            VppCommand::Push { push_w: -8000 }.with_charge_at_most(0),
+            VppCommand::Push { push_w: 0 }
+        );
+        for command in [
+            VppCommand::Push { push_w: 5000 },
+            VppCommand::ChargeOnly,
+            VppCommand::Exit,
+        ] {
+            assert_eq!(command.with_charge_at_most(0), command);
         }
     }
 

@@ -95,6 +95,11 @@ pub struct GenericInverterState {
     /// None when the SOC is exact.
     pub battery_soc_high: Option<f32>,
 
+    /// Prefixes of the parallel units (`battery_extra_prefixes`) whose SOC did not read this
+    /// cycle: not live, unavailable or not a number. The master read still succeeds; the fleet
+    /// reports the inverters not live (`sensor.fluxion_control_path`). Empty for a single unit.
+    pub units_not_read: Vec<String>,
+
     /// When the source last had new data (the newest heartbeat `last_updated`), if known. The
     /// state reader takes it as the read time, so a frozen source counts as stale from when it
     /// froze, not from its last successful read (PR #647 R5-2).
@@ -109,6 +114,14 @@ pub struct GenericInverterState {
 
     /// Grid import power (W) - separate from grid_power for clarity
     pub grid_import_w: Option<f32>,
+
+    /// Grid import per phase at the meter (W, positive = import, negative = export); `None`
+    /// unless all three phases read
+    pub grid_phase_import_w: Option<[f32; 3]>,
+
+    /// The inverter's own main breaker setting (A, `main_breaker_current_limit`); `None` when it
+    /// does not read. The main breaker protection's limit when `control.main_breaker_a` is unset
+    pub main_breaker_limit_a: Option<f32>,
 
     /// Grid export power (W) - separate from grid_power for clarity
     pub grid_export_w: Option<f32>,
@@ -505,6 +518,16 @@ pub trait VendorEntityMapper: Send + Sync {
 
     /// Get entity ID for grid import power
     fn get_grid_import_power_entity(&self, _inverter_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Get entity IDs for the meter power of phases L1–L3 (W, positive = export)
+    fn get_grid_phase_power_entities(&self, _inverter_id: &str) -> Option<[String; 3]> {
+        None
+    }
+
+    /// Get entity ID of the inverter's main breaker current setting (A)
+    fn get_main_breaker_limit_entity(&self, _inverter_id: &str) -> Option<String> {
         None
     }
 

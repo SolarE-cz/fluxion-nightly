@@ -308,6 +308,19 @@ impl VendorEntityMapper for SolaxEntityMapper {
         Some(format!("sensor.{}_grid_import", inverter_id))
     }
 
+    fn get_grid_phase_power_entities(&self, inverter_id: &str) -> Option<[String; 3]> {
+        // Meter power per phase, same sign as measured_power: positive = export
+        Some([1, 2, 3].map(|phase| format!("sensor.{inverter_id}_measured_power_l{phase}")))
+    }
+
+    fn get_main_breaker_limit_entity(&self, inverter_id: &str) -> Option<String> {
+        // Holding 0x71 (X3: 10–250 A); the firmware does not apply it under remote control
+        Some(format!(
+            "number.{}_main_breaker_current_limit",
+            self.control_prefix(inverter_id)
+        ))
+    }
+
     fn get_grid_export_power_entity(&self, inverter_id: &str) -> Option<String> {
         Some(format!("sensor.{}_grid_export", inverter_id))
     }
@@ -610,6 +623,14 @@ impl VendorEntityMapper for SolaxUltraEntityMapper {
 
     fn get_grid_import_power_entity(&self, inverter_id: &str) -> Option<String> {
         SolaxEntityMapper::new().get_grid_import_power_entity(inverter_id)
+    }
+
+    fn get_grid_phase_power_entities(&self, inverter_id: &str) -> Option<[String; 3]> {
+        SolaxEntityMapper::new().get_grid_phase_power_entities(inverter_id)
+    }
+
+    fn get_main_breaker_limit_entity(&self, inverter_id: &str) -> Option<String> {
+        self.solax.get_main_breaker_limit_entity(inverter_id)
     }
 
     fn get_grid_export_power_entity(&self, inverter_id: &str) -> Option<String> {

@@ -457,6 +457,7 @@ pub const ADDON_ONLY_OPTIONS: &[&[&str]] = &[
     &["strategies", "winter_reserve", "export_selection"],
     &["strategies", "winter_reserve", "daily_export_hours"],
     &["control", "vpp_direct_enabled"],
+    &["control", "main_breaker_a"],
 ];
 
 /// Per-inverter add-on-only options (brief H36, pair SOC), applied to the inverter of
@@ -818,6 +819,20 @@ mod tests {
         config.control.vpp_direct_enabled = true;
         assert!(overlay_addon_options(&mut config, &serde_json::json!({"control": {}})).is_empty());
         assert!(config.control.vpp_direct_enabled);
+    }
+
+    /// `control.main_breaker_a` from the add-on UI applies over `config.json`
+    #[test]
+    fn addon_main_breaker_overrides_the_web_ui_config() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.control.main_breaker_a, None);
+        overlay_addon_options(
+            &mut config,
+            &serde_json::json!({"control": {"main_breaker_a": 50}}),
+        );
+        assert_eq!(config.control.main_breaker_a, Some(50));
+        let system: fluxion_core::SystemConfig = config.into();
+        assert_eq!(system.control_config.main_breaker_a, Some(50));
     }
 
     /// H36: the add-on UI's `inverters[].control_entity_prefix` applies over `config.json`,

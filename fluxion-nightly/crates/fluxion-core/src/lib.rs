@@ -14,6 +14,7 @@ pub mod async_systems;
 pub mod async_tasks;
 pub mod backtest;
 pub mod battery_cost_basis;
+pub mod breaker_limit;
 pub mod components;
 pub mod config_events;
 pub mod continuous_systems;

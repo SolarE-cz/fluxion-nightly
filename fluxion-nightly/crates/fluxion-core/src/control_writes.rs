@@ -100,6 +100,32 @@ struct Persister {
     vpp_saved: Mutex<Option<DateTime<Utc>>>,
 }
 
+/// Whether the latest inverter state read worked, for `sensor.fluxion_control_path`. A read that
+/// fails (inverter dead, Modbus dongle unplugged, integration offline) leaves FluxION unable to
+/// control the site. Reporting only: no control decision reads it.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InverterReadHealth {
+    /// `None` before the first read completed; `Some(true)` when the latest read of every
+    /// configured inverter worked, `Some(false)` when the latest read of any inverter failed
+    pub live: Option<bool>,
+    /// Time of the first failed read of the current unbroken run of failures; `None` while live
+    /// or before the first read
+    pub not_live_since: Option<DateTime<Utc>>,
+}
+
+impl InverterReadHealth {
+    /// Record one read cycle: `all_ok` when every configured inverter read worked, at `now`.
+    /// A failure keeps the start of a run that is already going; a success clears it.
+    pub fn record(&mut self, all_ok: bool, now: DateTime<Utc>) {
+        if all_ok {
+            self.not_live_since = None;
+        } else if self.live != Some(false) {
+            self.not_live_since = Some(now);
+        }
+        self.live = Some(all_ok);
+    }
+}
+
 /// EEPROM and direct VPP writes of this add-on. Shared by the inverter adapter, the HotStandBy
 /// system and the entity publisher; the counts survive restarts in [`DEFAULT_PATH`].
 #[derive(Resource, Debug, Clone, Default)]
@@ -411,6 +437,32 @@ pub fn control_path_report(control: &ControlConfig, path: Option<&ModePath>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inverter_read_health_transitions() {
+        let at = |s: &str| -> DateTime<Utc> { s.parse().unwrap() };
+        let mut h = InverterReadHealth::default();
+        assert_eq!((h.live, h.not_live_since), (None, None));
+        h.record(true, at("2026-12-19T10:00:00Z"));
+        assert_eq!((h.live, h.not_live_since), (Some(true), None));
+        h.record(false, at("2026-12-19T10:00:05Z"));
+        assert_eq!(h.live, Some(false));
+        assert_eq!(h.not_live_since, Some(at("2026-12-19T10:00:05Z")));
+        h.record(false, at("2026-12-19T10:00:10Z"));
+        assert_eq!(h.not_live_since, Some(at("2026-12-19T10:00:05Z")));
+        h.record(true, at("2026-12-19T10:00:15Z"));
+        assert_eq!((h.live, h.not_live_since), (Some(true), None));
+        h.record(false, at("2026-12-19T10:00:20Z"));
+        assert_eq!(h.not_live_since, Some(at("2026-12-19T10:00:20Z")));
+    }
+
+    #[test]
+    fn inverter_read_health_first_read_failing_sets_since() {
+        let now: DateTime<Utc> = "2026-12-19T10:00:00Z".parse().unwrap();
+        let mut h = InverterReadHealth::default();
+        h.record(false, now);
+        assert_eq!((h.live, h.not_live_since), (Some(false), Some(now)));
+    }
 
     fn at(minutes: i64) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")

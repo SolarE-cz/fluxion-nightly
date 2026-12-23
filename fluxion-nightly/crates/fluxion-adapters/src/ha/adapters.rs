@@ -80,6 +80,9 @@ pub struct HomeAssistantInverterAdapter {
     pair_soc_degraded: Mutex<std::collections::HashSet<String>>,
     /// `control.vpp_direct_enabled` with its preconditions met: read the VPP mode back
     vpp_direct: bool,
+    /// Read the meter power of each phase and the inverter's main breaker setting
+    /// (main breaker protection: `control.main_breaker_a`, or direct VPP)
+    read_grid_phases: bool,
     /// Last direct VPP block written per control prefix (dropped on any write error)
     vpp_written: Mutex<HashMap<String, VppWritten>>,
     /// Direct VPP entities per inverter, resolved by key (shared with the startup check)
@@ -367,6 +370,7 @@ impl HomeAssistantInverterAdapter {
             heartbeat_discovery_warned: Mutex::new(std::collections::HashSet::new()),
             standby_units: Mutex::new(std::collections::HashSet::new()),
             vpp_direct: false,
+            read_grid_phases: false,
             vpp_written: Mutex::new(HashMap::new()),
             vpp_entities,
             write_log: ControlWriteLog::in_memory(),
@@ -385,6 +389,15 @@ impl HomeAssistantInverterAdapter {
     #[must_use]
     pub fn with_vpp_direct(mut self, enabled: bool) -> Self {
         self.vpp_direct = enabled;
+        self
+    }
+
+    /// `read_state` also reads the grid power of each phase and the inverter's main
+    /// breaker setting, for the main breaker protection (`control.main_breaker_a`, or direct
+    /// VPP). Off by default (no extra reads).
+    #[must_use]
+    pub fn with_grid_phases(mut self, enabled: bool) -> Self {
+        self.read_grid_phases = enabled;
         self
     }
 
@@ -594,21 +607,23 @@ impl HomeAssistantInverterAdapter {
     /// That never overstates the pair's energy, and the master keeps getting commands while a unit
     /// is out; the unit's own BMS still guards its battery. Returns the SOC, the (prefix, SOC) of
     /// each unit, and whether the SOC is uncertain (`own_uncertain`, a unit's module fallback, the
-    /// hold, or the own-energy fallback), which blocks forced discharge.
+    /// hold, or the own-energy fallback), which blocks forced discharge; and the prefixes of the
+    /// units whose SOC did not read (reported as `units_not_read`).
     async fn read_battery_soc(
         &self,
         inverter_id: &str,
         own: SocReading,
         master_quiet: bool,
-    ) -> Result<(SocReading, Vec<(String, f32)>)> {
+    ) -> Result<(SocReading, Vec<(String, f32)>, Vec<String>)> {
         let own_soc = own.soc;
         let own_uncertain = own.uncertain;
         let Some(weights) = self.battery_soc_weights.get(inverter_id) else {
-            return Ok((own, Vec::new()));
+            return Ok((own, Vec::new(), Vec::new()));
         };
         let now = Utc::now();
         let mut readings = Vec::with_capacity(weights.extras.len());
         let mut unreadable = Vec::new();
+        let mut unreadable_units = Vec::new();
         let mut uncertain = own_uncertain;
         let mut read_sum = 0.0;
         let mut high_sum = 0.0;
@@ -633,6 +648,7 @@ impl HomeAssistantInverterAdapter {
                         );
                     }
                     unreadable.push(entity);
+                    unreadable_units.push(prefix.clone());
                 }
             }
         }
@@ -659,6 +675,7 @@ impl HomeAssistantInverterAdapter {
                     uncertain,
                 },
                 readings,
+                unreadable_units,
             ));
         }
         let held = self.battery_soc_last_good.lock().get(inverter_id).copied();
@@ -672,6 +689,7 @@ impl HomeAssistantInverterAdapter {
                     uncertain: true,
                 },
                 Vec::new(),
+                unreadable_units,
             ));
         }
         // The units that did read count with their SOC, the unreadable ones as empty
@@ -702,6 +720,7 @@ impl HomeAssistantInverterAdapter {
                 uncertain: true,
             },
             Vec::new(),
+            unreadable_units,
         ))
     }
 
@@ -1115,6 +1134,44 @@ impl HomeAssistantInverterAdapter {
         extras
     }
 
+    /// What the read-only parallel units put out on the AC side (W): their PV less their battery
+    /// charge, summed; `None` without parallel units. solax_modbus's `house_load` is the
+    /// master's own inverter power less the meter (`inverter_power - measured_power`), so on a
+    /// parallel system it leaves this out: a slave charging 15 kW from the grid made the house
+    /// load 15 kW too high. Units of `pv_extra_prefixes` come from `extras`; units only in
+    /// `battery_extra_prefixes` are read here (PV and battery power, read-only). An unreadable
+    /// value counts as 0.
+    async fn parallel_units_output_w(&self, inverter_id: &str, extras: &PvExtras) -> Option<f32> {
+        let pv_units = self.pv_extra_prefixes.get(inverter_id);
+        let battery_only: Vec<&String> = self
+            .battery_soc_weights
+            .get(inverter_id)
+            .map(|w| {
+                w.extras
+                    .iter()
+                    .map(|(prefix, _)| prefix)
+                    .filter(|p| pv_units.is_none_or(|units| !units.contains(p)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if pv_units.is_none_or(Vec::is_empty) && battery_only.is_empty() {
+            return None;
+        }
+        let mut output_w = extras.power_w - extras.battery_power_w.unwrap_or(0.0);
+        for prefix in battery_only {
+            let pv = self
+                .read_sensor_float(&self.mapper.get_pv_power_entity(prefix))
+                .await
+                .unwrap_or(0.0);
+            let battery = self
+                .read_sensor_float(&self.mapper.get_battery_power_entity(prefix))
+                .await
+                .unwrap_or(0.0);
+            output_w += pv - battery;
+        }
+        Some(output_w)
+    }
+
     /// Use the given pre-actuation guard settings (e.g. `control.auto_unlock_inverter`)
     #[must_use]
     pub fn with_guard(mut self, guard: ActuationGuardConfig) -> Self {
@@ -1207,6 +1264,37 @@ impl HomeAssistantInverterAdapter {
     {
         let entity = getter(inverter_id)?;
         self.read_sensor_float(&entity).await.ok()
+    }
+
+    /// Grid import per phase (W, positive = import), when all three phases read. Read only for
+    /// the main breaker protection (`with_grid_phases`).
+    async fn read_grid_phase_import(&self, inverter_id: &str) -> Option<[f32; 3]> {
+        if !self.read_grid_phases {
+            return None;
+        }
+        let mut import = [0.0; 3];
+        for (w, entity) in import
+            .iter_mut()
+            .zip(self.mapper.get_grid_phase_power_entities(inverter_id)?)
+        {
+            // The meter counts export as positive (solax_modbus: `grid_import` is
+            // −`measured_power` when negative, and its own breaker protection takes a phase
+            // with more house load as a lower `measured_power_lN`)
+            *w = -self.read_sensor_float(&entity).await.ok()?;
+        }
+        Some(import)
+    }
+
+    /// The inverter's own main breaker setting (A); with the phase powers only
+    async fn read_main_breaker_limit(&self, inverter_id: &str) -> Option<f32> {
+        if !self.read_grid_phases {
+            return None;
+        }
+        let entity = self.mapper.get_main_breaker_limit_entity(inverter_id)?;
+        self.read_sensor_float(&entity)
+            .await
+            .ok()
+            .filter(|a| a.is_finite() && *a > 0.0)
     }
 
     /// Helper to read the vendor's manual sub-mode; `None` when unavailable or not recognised
@@ -1312,7 +1400,7 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
         // Capacity-weighted with read-only parallel units' batteries (battery_extra_prefixes). A
         // unit's standby is believed only while this master shows no sun and no charge (R6-1).
         let master_quiet = pv_power <= STANDBY_MASTER_PV_MAX_W && battery_power <= STANDBY_POWER_W;
-        let (battery_reading, battery_units) = self
+        let (battery_reading, battery_units, units_not_read) = self
             .read_battery_soc(inverter_id, own, master_quiet)
             .await?;
         let battery_soc = battery_reading.soc;
@@ -1345,6 +1433,8 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
                 self.mapper.get_grid_import_power_entity(id)
             })
             .await;
+        let grid_phase_import_w = self.read_grid_phase_import(inverter_id).await;
+        let main_breaker_limit_a = self.read_main_breaker_limit(inverter_id).await;
         let grid_export_w = self
             .read_optional_sensor(inverter_id, |id| {
                 self.mapper.get_grid_export_power_entity(id)
@@ -1415,6 +1505,10 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
         // the inverter itself reported.
         let extras = self.read_pv_extras(inverter_id).await;
         let pv_power = pv_power + extras.power_w;
+        let house_load_w = match self.parallel_units_output_w(inverter_id, &extras).await {
+            Some(units_w) => house_load_w.map(|w| (w + units_w).max(0.0)),
+            None => house_load_w,
+        };
         let today_solar_energy_kwh = today_solar_energy_kwh.map(|kwh| kwh + extras.today_kwh);
         let total_solar_energy_kwh = total_solar_energy_kwh.map(|kwh| kwh + extras.total_kwh);
 
@@ -1489,10 +1583,13 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
             work_mode_unknown,
             battery_soc_uncertain,
             battery_soc_high,
+            units_not_read,
             data_at,
             // Load & Grid detailed
             house_load_w,
             grid_import_w,
+            grid_phase_import_w,
+            main_breaker_limit_a,
             grid_export_w,
             grid_import_today_kwh,
             grid_export_today_kwh,
@@ -2773,7 +2870,9 @@ mod tests {
         assert!((state.total_solar_energy_kwh.unwrap() - 4000.0).abs() < 0.01);
         assert!((state.battery_soc - 55.0).abs() < 0.01);
         assert!((state.battery_power_w - 1200.0).abs() < 0.01);
-        assert_eq!(state.house_load_w, Some(800.0));
+        // The master's house load (800 W) plus what the unit puts out: its 5 500 W of PV (its
+        // battery power does not read)
+        assert_eq!(state.house_load_w, Some(6300.0));
         untouched.assert_async().await;
     }
 
@@ -2822,7 +2921,10 @@ mod tests {
         assert!((state.pv_power_w - 3591.0).abs() < 0.01);
         assert!((state.battery_power_w - 839.0).abs() < 0.01);
         assert_eq!(state.extra_battery_power_w, Some(703.0));
-        assert_eq!(state.house_load_w, Some(447.0));
+        // solax_modbus's house load is the master's alone (447 W); the unit puts out 2 256 W of
+        // PV less 703 W into its battery: 2 000 W, as the balance says (PV 3 591 − batteries
+        // 1 542 − export 49, the export being master inverter 496 − 447)
+        assert_eq!(state.house_load_w, Some(2000.0));
         untouched.assert_async().await;
         no_writes.assert_async().await;
     }
@@ -3013,6 +3115,29 @@ mod tests {
             )]))
     }
 
+    /// A unit of `battery_extra_prefixes` only (Jakub's pair, 2026-12-22): at night the pair
+    /// charges 2 × 15 kW while the cars take 30 kW. solax_modbus's house load is the master's
+    /// inverter power less the meter (−15 + 60 = 45 kW); with the slave's 15 kW charge it is 30 kW
+    #[tokio::test]
+    async fn house_load_counts_the_slave_battery_of_a_pair() {
+        let mut server = Server::new_async().await;
+        battery_states(&mut server, "40", "40", 0, 5).await;
+        for (entity, state) in [
+            ("sensor.solax_80_house_load", "45000"),
+            ("sensor.solax_81_pv_power_total", "0"),
+            ("sensor.solax_81_battery_power_charge", "15000"),
+        ] {
+            mock_state(&mut server, entity, state).await;
+        }
+        let state = battery_weights_adapter(server.url())
+            .read_state("solax_80")
+            .await
+            .unwrap();
+        assert_eq!(state.house_load_w, Some(30_000.0));
+        // Its battery is not counted as the pair's extra battery power (PV extras only)
+        assert_eq!(state.extra_battery_power_w, None);
+    }
+
     #[tokio::test]
     async fn battery_soc_is_capacity_weighted_with_parallel_unit() {
         let mut server = Server::new_async().await;
@@ -3144,6 +3269,7 @@ mod tests {
             state.battery_soc
         );
         assert!(adapter.battery_soc_warned.lock().is_empty());
+        assert!(state.units_not_read.is_empty());
 
         let mut server = Server::new_async().await;
         battery_states(&mut server, "40", "80", 30 * 60, 125).await;
@@ -3153,6 +3279,8 @@ mod tests {
         assert!((state.battery_soc - 25.0).abs() < 0.01);
         assert!(state.battery_soc_uncertain);
         assert_eq!(adapter.battery_soc_warned.lock().len(), 1);
+        // The fleet sees the slave out (sensor.fluxion_control_path inverters_live)
+        assert_eq!(state.units_not_read, ["solax_81"]);
     }
 
     /// Jakub 2026-12-10: after an HA restart both Ultras lost `battery_total_capacity_charge`
@@ -5240,6 +5368,52 @@ mod tests {
             let state = adapter.read_state("solax_80").await.unwrap();
             assert_eq!(state.vpp_mode, expected);
             readback.assert_async().await;
+        }
+    }
+
+    /// Grid import per phase (`control.main_breaker_a`): the meter counts export as positive, so
+    /// the sign turns; not read when off, and unknown when one phase does not read
+    #[tokio::test]
+    async fn grid_phases_are_read_as_import() {
+        for (enabled, l3, expected) in [
+            (true, "-20910", Some([20_914.0, -300.0, 20_910.0])),
+            (true, "unavailable", None),
+            (false, "-20910", None),
+        ] {
+            let mut server = isolated_server().await;
+            master_states(&mut server).await;
+            for (entity, state) in [
+                ("sensor.solax_80_measured_power_l1", "-20914"),
+                ("sensor.solax_80_measured_power_l2", "300"),
+                ("sensor.solax_80_measured_power_l3", l3),
+            ] {
+                mock_state(&mut server, entity, state).await;
+            }
+            let adapter = extras_adapter(server.url()).with_grid_phases(enabled);
+            let state = adapter.read_state("solax_80").await.unwrap();
+            assert_eq!(state.grid_phase_import_w, expected, "{enabled} {l3}");
+        }
+    }
+
+    /// The inverter's own breaker setting is read with the phases, when it reads
+    #[tokio::test]
+    async fn the_breaker_setting_is_read_with_the_phases() {
+        for (enabled, breaker, limit) in [
+            (true, "50", Some(50.0)),
+            (true, "unavailable", None),
+            (false, "50", None),
+        ] {
+            let mut server = isolated_server().await;
+            master_states(&mut server).await;
+            mock_state(
+                &mut server,
+                "number.solax_80_main_breaker_current_limit",
+                breaker,
+            )
+            .await;
+            let adapter = extras_adapter(server.url()).with_grid_phases(enabled);
+            let state = adapter.read_state("solax_80").await.unwrap();
+            assert_eq!(state.main_breaker_limit_a, limit, "{enabled} {breaker}");
         }
     }
 }

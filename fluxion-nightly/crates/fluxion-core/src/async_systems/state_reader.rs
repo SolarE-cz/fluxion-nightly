@@ -44,6 +44,7 @@ pub fn setup_inverter_state_reader(
     let state_timer = crate::resources::StateReadTimer::new(5); // 5 seconds interval
 
     commands.insert_resource(state_reader);
+    commands.insert_resource(crate::control_writes::InverterReadHealth::default());
     commands.insert_resource(state_timer);
     info!("✅ Inverter state reader initialized with 5-second read interval");
 }
@@ -55,6 +56,7 @@ pub fn read_inverter_states_system(
     state_timer: ResMut<crate::resources::StateReadTimer>,
     clock: Option<Res<crate::resources::ClockResource>>,
     system_config: Option<Res<fluxion_types::config::SystemConfig>>,
+    read_health: Option<ResMut<crate::control_writes::InverterReadHealth>>,
     mut commands: Commands,
     mut inverters: Query<(Entity, &Inverter, Option<&mut RawInverterState>)>,
 ) {
@@ -67,7 +69,10 @@ pub fn read_inverter_states_system(
     debug!("📡 Reading inverter states...");
 
     // Read state for each inverter directly
+    let mut read_any = false;
+    let mut all_ok = true;
     for (entity, inverter, existing_state) in inverters.iter_mut() {
+        read_any = true;
         match state_reader.read_state(&inverter.id) {
             Ok(mut state) => {
                 if let Some(config) = system_config.as_deref()
@@ -87,6 +92,11 @@ pub fn read_inverter_states_system(
                     inverter.id, state.battery_soc
                 );
 
+                // A parallel unit that did not read leaves the site not live for the fleet
+                if !state.units_not_read.is_empty() {
+                    all_ok = false;
+                }
+
                 // The data's own time when the source knows it (never in the future)
                 let now = crate::resources::clock_now(clock.as_deref());
                 let last_updated = state.data_at.map_or(now, |at| at.min(now));
@@ -103,9 +113,15 @@ pub fn read_inverter_states_system(
                 }
             }
             Err(e) => {
+                all_ok = false;
                 warn!("❌ Failed to read state for {}: {}", inverter.id, e);
             }
         }
+    }
+    // Reporting only (sensor.fluxion_control_path): the cycle is live when every read worked,
+    // parallel units included
+    if read_any && let Some(mut health) = read_health {
+        health.record(all_ok, crate::resources::clock_now(clock.as_deref()));
     }
 }
 

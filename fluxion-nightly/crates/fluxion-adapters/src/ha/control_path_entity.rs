@@ -12,7 +12,7 @@
 
 //! `sensor.fluxion_control_path`: whether FluxION drives the inverter with direct VPP
 //! (`direct_vpp`), with the EEPROM mode writes (`eeprom`) or not at all (`off`), and how many
-//! EEPROM writes it sent. The fleet reporter reads it for the CRM.
+//! EEPROM writes it sent, and whether the inverters can be read. The fleet reporter reads it for the CRM.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +28,7 @@ use tracing::warn;
 use crate::ha::dashboard_entities::{payload_hash, should_publish};
 use crate::ha::plugin::HaClientResource;
 use fluxion_core::control_writes::{
-    ControlPathReport, ControlWriteLog, WriteCounts, control_path_report,
+    ControlPathReport, ControlWriteLog, InverterReadHealth, WriteCounts, control_path_report,
 };
 use fluxion_core::vpp::VppPathState;
 use fluxion_core::{DebugModeConfig, SystemConfig};
@@ -44,6 +44,7 @@ const EVALUATE_INTERVAL: Duration = Duration::from_secs(60);
 pub fn control_path_payload(
     report: &ControlPathReport,
     counts: &WriteCounts,
+    health: &InverterReadHealth,
     debug: bool,
 ) -> (String, Value) {
     let time = |t: Option<DateTime<Utc>>| t.map(|t| t.to_rfc3339());
@@ -61,6 +62,8 @@ pub fn control_path_payload(
             "eeprom_writes_total": counts.eeprom_writes_total,
             "last_eeprom_write": time(counts.last_eeprom_write),
             "last_vpp_write": time(counts.last_vpp_write),
+            "inverters_live": health.live,
+            "inverters_not_live_since": time(health.not_live_since),
         }),
     )
 }
@@ -101,6 +104,7 @@ pub fn publish_control_path_system(
     debug_mode: Option<Res<DebugModeConfig>>,
     vpp_path: Option<Res<VppPathState>>,
     write_log: Option<Res<ControlWriteLog>>,
+    read_health: Option<Res<InverterReadHealth>>,
 ) {
     let (Some(client), Some(system_config), Some(write_log)) =
         (ha_client, system_config, write_log)
@@ -120,7 +124,8 @@ pub fn publish_control_path_system(
     let report = control_path_report(&system_config.control_config, path.as_ref());
     let counts = write_log.counts(Utc::now());
     let debug = debug_mode.as_ref().is_some_and(|d| d.enabled);
-    let (value, mut attributes) = control_path_payload(&report, &counts, debug);
+    let health = read_health.as_deref().copied().unwrap_or_default();
+    let (value, mut attributes) = control_path_payload(&report, &counts, &health, debug);
     let hash = change_hash(&value, &attributes);
     if state.in_flight.load(Ordering::Acquire) {
         return;
@@ -185,8 +190,12 @@ mod tests {
 
     #[test]
     fn payload_carries_path_and_counts() {
-        let (state, attrs) =
-            control_path_payload(&direct(), &counts("2026-12-16T11:00:00Z"), false);
+        let (state, attrs) = control_path_payload(
+            &direct(),
+            &counts("2026-12-16T11:00:00Z"),
+            &InverterReadHealth::default(),
+            false,
+        );
         assert_eq!(state, "direct_vpp");
         assert_eq!(attrs["vpp_modes"], "modes_1_7");
         assert_eq!(attrs["no_mode8"], json!(["ultra"]));
@@ -210,7 +219,12 @@ mod tests {
             no_mode8: vec![],
             reason: Some("old integration".to_owned()),
         };
-        let (state, attrs) = control_path_payload(&report, &counts("2026-12-16T11:00:00Z"), true);
+        let (state, attrs) = control_path_payload(
+            &report,
+            &counts("2026-12-16T11:00:00Z"),
+            &InverterReadHealth::default(),
+            true,
+        );
         assert_eq!(state, "eeprom");
         assert_eq!(attrs["reason"], "old integration");
         assert_eq!(attrs["vpp_modes"], Value::Null);
@@ -219,13 +233,49 @@ mod tests {
 
     #[test]
     fn a_vpp_keep_alive_alone_does_not_change_the_hash() {
-        let (s1, a1) = control_path_payload(&direct(), &counts("2026-12-16T11:00:00Z"), false);
-        let (s2, a2) = control_path_payload(&direct(), &counts("2026-12-16T11:01:00Z"), false);
+        let (s1, a1) = control_path_payload(
+            &direct(),
+            &counts("2026-12-16T11:00:00Z"),
+            &InverterReadHealth::default(),
+            false,
+        );
+        let (s2, a2) = control_path_payload(
+            &direct(),
+            &counts("2026-12-16T11:01:00Z"),
+            &InverterReadHealth::default(),
+            false,
+        );
         assert_eq!(change_hash(&s1, &a1), change_hash(&s2, &a2));
 
         let mut more = counts("2026-12-16T11:01:00Z");
         more.eeprom_writes_total += 1;
-        let (s3, a3) = control_path_payload(&direct(), &more, false);
+        let (s3, a3) =
+            control_path_payload(&direct(), &more, &InverterReadHealth::default(), false);
         assert_ne!(change_hash(&s1, &a1), change_hash(&s3, &a3));
+    }
+
+    #[test]
+    fn payload_carries_inverter_liveness_with_json_types() {
+        let c = counts("2026-12-16T11:00:00Z");
+        let (_, attrs) = control_path_payload(&direct(), &c, &InverterReadHealth::default(), false);
+        assert_eq!(attrs["inverters_live"], Value::Null);
+        assert_eq!(attrs["inverters_not_live_since"], Value::Null);
+
+        let mut health = InverterReadHealth::default();
+        health.record(false, "2026-12-19T10:00:05Z".parse().unwrap());
+        let (s2, a2) = control_path_payload(&direct(), &c, &health, false);
+        assert_eq!(a2["inverters_live"], json!(false));
+        assert_eq!(a2["inverters_not_live_since"], "2026-12-19T10:00:05+00:00");
+
+        // A further failure changes nothing, so nothing is republished
+        health.record(false, "2026-12-19T10:00:10Z".parse().unwrap());
+        let (s3, a3) = control_path_payload(&direct(), &c, &health, false);
+        assert_eq!(change_hash(&s2, &a2), change_hash(&s3, &a3));
+
+        health.record(true, "2026-12-19T10:00:15Z".parse().unwrap());
+        let (s4, a4) = control_path_payload(&direct(), &c, &health, false);
+        assert_eq!(a4["inverters_live"], json!(true));
+        assert_eq!(a4["inverters_not_live_since"], Value::Null);
+        assert_ne!(change_hash(&s3, &a3), change_hash(&s4, &a4));
     }
 }

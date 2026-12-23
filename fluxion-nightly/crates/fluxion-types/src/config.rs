@@ -234,6 +234,13 @@ pub struct ControlConfig {
     #[serde(default)]
     pub export_limit_hard_cap_w: Option<u32>,
 
+    /// Rated current (A) of the site's three-phase main breaker: a direct VPP charge push takes
+    /// only what the grid meter leaves free below 3 × A × 220 V, per phase, and stops when the import
+    /// does not read. Unset or 0: the inverter's own `main_breaker_current_limit` when it reads,
+    /// else no limit (the inverter ignores its own setting under direct VPP). Default: None
+    #[serde(default)]
+    pub main_breaker_a: Option<u32>,
+
     /// Export limit (W) while curtailed. Node-RED used 10 W on SolaX Ultra sites because 0 W
     /// misbehaves there. Default: 0
     #[serde(default = "default_export_limit_min_w")]
@@ -376,6 +383,7 @@ impl Default for ControlConfig {
             export_curtailment_enabled: false,
             export_curtail_at_or_below_czk: 0.0,
             export_limit_hard_cap_w: None,
+            main_breaker_a: None,
             export_limit_min_w: 0,
             force_discharge_enabled: false,
             hold_pv_to_battery: false,
