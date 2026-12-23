@@ -159,6 +159,10 @@ pub struct EvaluationRequest {
     /// Cautious-PV signal from the solar forecast error; `None` = fewer than 3 measured days
     #[serde(default)]
     pub cautious_pv: Option<fluxion_types::CautiousPvSignal>,
+
+    /// Grid import limit of the main breaker with the measured load; `None` = no limit known
+    #[serde(default)]
+    pub grid_limit: Option<fluxion_types::GridImportLimit>,
 }
 
 /// Operation mode decision

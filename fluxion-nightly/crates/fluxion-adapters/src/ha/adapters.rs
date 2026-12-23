@@ -1621,11 +1621,11 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
             String::new()
         };
         info!(
-            "✅ [ADAPTER] Inverter state: SOC={:.1}%{}, Mode={:?}, Grid={:.0}W, Batt={:.0}W, PV={:.0}W, IM={:.2}kW",
+            "✅ [ADAPTER] Inverter state: SOC={:.1}%{}, Mode={:?}, Grid={:+.0}W (+ import), Batt={:.0}W, PV={:.0}W, IM={:.2}kW",
             state.battery_soc,
             soc_detail,
             state.work_mode,
-            state.grid_power_w,
+            state.grid_net_import_w(),
             state.battery_power_w,
             state.pv_power_w,
             state.grid_import_today_kwh.unwrap_or_default()
@@ -6444,6 +6444,7 @@ mod fixed_buy_horizon_tests {
             hold_pv_to_battery: false,
             min_charge_kwh: 0.0,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         };
         let plan = plan_from(
             &blocks,

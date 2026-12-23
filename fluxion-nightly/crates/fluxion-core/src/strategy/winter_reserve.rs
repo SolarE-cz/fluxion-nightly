@@ -29,6 +29,40 @@ use crate::battery_cost_basis::one_way_efficiency;
 /// Re-plan on a head call once the cached plan is this old (PRD "Re-plan triggers").
 const REPLAN_MAX_AGE_MIN: i64 = 15;
 
+/// Under a main breaker limit, a head call replans when the measured load (cars included) moves
+/// more than this from the load the plan's head block has (kW): the breaker guard then gives the
+/// battery less than planned (or more, once a car stops), and the replan moves the rest to later
+/// blocks.
+const LOAD_REPLAN_KW: f32 = 1.5;
+
+/// Fewest seconds between two replans on the measured load (a meter that jumps does not replan
+/// every cycle)
+const LOAD_REPLAN_MIN_SECS: i64 = 60;
+
+/// The measured load must stay out of the band this long before it replans: a car stays, a
+/// kettle or a meter poll that lands before the battery power's does not
+const LOAD_REPLAN_PERSIST_SECS: i64 = 30;
+
+/// Load (kWh) to add to the head block under a main breaker limit: the measured load of the site
+/// without the batteries (`measured_net_load_kw`, net of PV) beyond the block's expected load net
+/// of PV, over the block's length. 0 without a limit or a measurement, and never negative: a
+/// lower measured load keeps the forecast (owner 2026-12-23: react to extra load now, a load
+/// forecast comes later).
+pub fn head_load_raise_kwh(
+    head: &PlanBlock,
+    battery: &BatteryParams,
+    measured_net_load_kw: Option<f32>,
+) -> f32 {
+    if battery.max_import_kw.is_none() {
+        return 0.0;
+    }
+    let Some(measured_kw) = measured_net_load_kw.filter(|w| w.is_finite()) else {
+        return 0.0;
+    };
+    let h = head.duration_minutes as f32 / 60.0;
+    (measured_kw * h - (head.load_kwh - head.pv_kwh.max(0.0))).max(0.0)
+}
+
 /// Battery and grid-connection limits of one site.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BatteryParams {
@@ -68,6 +102,28 @@ pub struct BatteryParams {
     /// the end of the horizon. `None` = unknown: both fall back to `cheap_ref`.
     #[serde(default)]
     pub charge_cost_czk_per_kwh: Option<f32>,
+    /// Grid import cap of the main breaker (kW, three-phase total; see
+    /// [`fluxion_types::GridImportLimit`]). A Charge block takes at most this less the block's
+    /// load net of PV, never below 0, as the breaker guard holds the import there. `None`: no
+    /// limit known, a Charge runs at `max_charge_kw`.
+    #[serde(default)]
+    pub max_import_kw: Option<f32>,
+}
+
+impl BatteryParams {
+    /// AC energy (kWh) a Charge can take from grid and PV in `block`: `max_charge_kw` for the
+    /// block, less what the import cap leaves no room for (the block's load net of PV).
+    pub fn charge_room_kwh(&self, block: &PlanBlock) -> f32 {
+        let h = block.duration_minutes as f32 / 60.0;
+        let cmax = self.max_charge_kw * h;
+        match self.max_import_kw.filter(|cap| cap.is_finite()) {
+            Some(cap) => {
+                let net_load = block.load_kwh - block.pv_kwh.max(0.0);
+                cmax.min((cap * h - net_load).max(0.0))
+            }
+            None => cmax,
+        }
+    }
 }
 
 /// Tunables of the strategy (`strategies.winter_reserve` config section).
@@ -433,7 +489,7 @@ impl DpStep<'_> {
         let b = self.battery;
         let (_, emax) = b.bounds_kwh();
         let one_way = one_way_efficiency(b.efficiency);
-        let block_stored = b.max_charge_kw * self.block.duration_minutes as f32 / 60.0 * one_way;
+        let block_stored = b.charge_room_kwh(self.block) * one_way;
         let guard_kwh = b.guard_cutoff_kwh().min(emax).min(self.charge_cap_kwh);
         let room = guard_kwh - energy_kwh.clamp(0.0, emax);
         if room <= 1e-6 && self.charge_cap_kwh < emax {
@@ -1028,7 +1084,11 @@ fn simulate_block_capped(
             o.grid_import_kwh = deficit - q;
         }
         PlanMode::Charge => {
-            let c = cmax.min(((emax.min(charge_cap_kwh) - e) / one_way).max(0.0));
+            // Under the main breaker the grid charge gets what the house leaves (brief: the car
+            // first, the battery takes the rest)
+            let c = battery
+                .charge_room_kwh(block)
+                .min(((emax.min(charge_cap_kwh) - e) / one_way).max(0.0));
             o.battery_charge_kwh = c;
             o.energy_end_kwh = e + c * one_way;
             grid_balance(&mut o, load + c - pv, xmax);
@@ -1609,6 +1669,10 @@ struct PlanDumpBlock<'a> {
     #[serde(flatten)]
     block: &'a PlanBlock,
     floor_kwh: f32,
+    /// What the plan decided for the block (output, for diagnostics; not a planner input)
+    planned_mode: PlanMode,
+    planned_charge_kwh: f32,
+    planned_soc_end_pct: f32,
 }
 
 #[derive(Serialize)]
@@ -1677,6 +1741,9 @@ fn plan_dump<'a>(horizon: &'a [PlanBlock], replan: &Replan, soc_pct: f32) -> Pla
             .map(|(block, planned)| PlanDumpBlock {
                 block,
                 floor_kwh: planned.floor_kwh,
+                planned_mode: planned.mode,
+                planned_charge_kwh: planned.outcome.battery_charge_kwh,
+                planned_soc_end_pct: planned.soc_end_pct,
             })
             .collect(),
     }
@@ -1715,6 +1782,11 @@ struct CachedPlan {
     /// Force direction after the plan's head block: the last Charge or Export the planner
     /// applied, kept through SelfUse/Hold heads; the next replan starts from it
     direction: ForceDirection,
+    /// Grid import cap the plan used (`BatteryParams::max_import_kw`); a change replans
+    max_import_kw: Option<f32>,
+    /// Load (kWh) the plan added to its head block from the measured load (see
+    /// [`head_load_raise_kwh`]); a measured change beyond the threshold replans
+    head_raise_kwh: f32,
 }
 
 /// The levers the planner reads. VPR and the kill switch are applied by execution, so they are
@@ -1753,6 +1825,8 @@ pub struct WinterReserveStrategy {
     plan_count: AtomicUsize,
     /// The INFO that `daily_top_n` ignores the discharge-hour levers was logged
     top_n_levers_logged: std::sync::atomic::AtomicBool,
+    /// Since when the measured load has been out of the replan band (see `head_raise`)
+    load_moved_since: Mutex<Option<DateTime<Utc>>>,
 }
 
 impl WinterReserveStrategy {
@@ -1766,6 +1840,7 @@ impl WinterReserveStrategy {
             cache: Mutex::new(None),
             plan_count: AtomicUsize::new(0),
             top_n_levers_logged: std::sync::atomic::AtomicBool::new(false),
+            load_moved_since: Mutex::new(None),
         }
     }
 
@@ -1842,6 +1917,8 @@ pub fn battery_params(control: &ControlConfig) -> BatteryParams {
         ),
         // Set per evaluation from the measured cost of charge (`EvaluationContext`)
         charge_cost_czk_per_kwh: None,
+        // Set per evaluation from the main breaker limit (`EvaluationContext::grid_limit`)
+        max_import_kw: None,
     }
 }
 
@@ -2371,6 +2448,7 @@ impl WinterReserveStrategy {
         battery: &BatteryParams,
         is_head: bool,
         fingerprint: u64,
+        head_raise_kwh: f32,
     ) -> (PlannedBlock, Option<Replan>) {
         let first = horizon[0].start;
         let last = horizon[horizon.len() - 1].start;
@@ -2394,6 +2472,8 @@ impl WinterReserveStrategy {
                 || c.horizon_last_start != last
                 || c.price_fingerprint != fingerprint
                 || (c.min_soc_pct - battery.min_soc_pct).abs() > 1e-6
+                || c.max_import_kw != battery.max_import_kw
+                || (c.head_raise_kwh - head_raise_kwh).abs() > 1e-6
                 || now - c.planned_at > Duration::minutes(REPLAN_MAX_AGE_MIN)
                 || c.plan
                     .blocks
@@ -2437,8 +2517,53 @@ impl WinterReserveStrategy {
             price_fingerprint: fingerprint,
             min_soc_pct: battery.min_soc_pct,
             direction: direction.after(entry.mode),
+            max_import_kw: battery.max_import_kw,
+            head_raise_kwh,
         });
         (entry, Some(replanned))
+    }
+
+    /// Load (kWh) the head block `head` is planned with above its forecast: the measured raise
+    /// (`candidate`, see [`head_load_raise_kwh`]) when the block is new to the plan, or when it
+    /// has stayed more than `LOAD_REPLAN_KW` from the raise the plan has for
+    /// `LOAD_REPLAN_PERSIST_SECS` and the plan is at least `LOAD_REPLAN_MIN_SECS` old; else the
+    /// plan's raise (no replan).
+    fn head_raise(&self, now: DateTime<Utc>, head: &PlanBlock, candidate: f32) -> f32 {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut moved_since = self
+            .load_moved_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(c) = cache
+            .as_ref()
+            .filter(|c| c.plan.blocks.first().map(|b| b.start) == Some(head.start))
+        else {
+            *moved_since = None;
+            return candidate;
+        };
+        let h = head.duration_minutes as f32 / 60.0;
+        if (candidate - c.head_raise_kwh).abs() <= LOAD_REPLAN_KW * h {
+            *moved_since = None;
+            return c.head_raise_kwh;
+        }
+        let since = *moved_since.get_or_insert(now);
+        if now - since < Duration::seconds(LOAD_REPLAN_PERSIST_SECS)
+            || now - c.planned_at < Duration::seconds(LOAD_REPLAN_MIN_SECS)
+        {
+            return c.head_raise_kwh;
+        }
+        *moved_since = None;
+        tracing::info!(
+            "WinterReserve: measured load {:+.1} kW over the forecast in this block (was {:+.1} kW): the main breaker leaves the battery {} - replanning",
+            candidate / h,
+            c.head_raise_kwh / h,
+            if candidate > c.head_raise_kwh {
+                "less"
+            } else {
+                "more"
+            }
+        );
+        candidate
     }
 }
 
@@ -2452,7 +2577,11 @@ impl super::EconomicStrategy for WinterReserveStrategy {
         let tz = planner_tz(context);
         let mut battery = battery_params(context.control_config);
         battery.charge_cost_czk_per_kwh = context.battery_charge_cost_czk_per_kwh;
-        let horizon = self.horizon_blocks(context);
+        battery.max_import_kw = context
+            .grid_limit
+            .map(|l| l.cap_kw)
+            .filter(|kw| kw.is_finite() && *kw > 0.0);
+        let mut horizon = self.horizon_blocks(context);
         let block_start = context.price_block.block_start;
         let is_head = block_start <= now
             && now
@@ -2462,8 +2591,29 @@ impl super::EconomicStrategy for WinterReserveStrategy {
         let live_kwh = live_soc / 100.0 * capacity;
 
         let fingerprint = price_fingerprint(&horizon, context.user_levers);
-        let (entry, replanned) =
-            self.entry_for(now, &horizon, live_soc, tz, &battery, is_head, fingerprint);
+        // Under a main breaker limit the head block gets the measured extra load (a car): the
+        // battery is planned with what is left, and the rest moves to later blocks
+        let head_raise_kwh = if is_head {
+            let candidate = head_load_raise_kwh(
+                &horizon[0],
+                &battery,
+                context.grid_limit.and_then(|l| l.measured_net_load_kw),
+            );
+            self.head_raise(now, &horizon[0], candidate)
+        } else {
+            0.0
+        };
+        horizon[0].load_kwh += head_raise_kwh;
+        let (entry, replanned) = self.entry_for(
+            now,
+            &horizon,
+            live_soc,
+            tz,
+            &battery,
+            is_head,
+            fingerprint,
+            head_raise_kwh,
+        );
         if let Some(replan) = &replanned {
             let inputs = PlanInputs {
                 block_forecasts: context.block_forecasts.is_some(),
@@ -2617,6 +2767,7 @@ mod tests {
             hold_pv_to_battery: false,
             min_charge_kwh: 0.0,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 
@@ -3660,6 +3811,7 @@ mod tests {
             timezone: None,
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         }
     }
 
@@ -3776,6 +3928,282 @@ mod tests {
         assert_eq!(s.plan_count.load(Ordering::Relaxed), 2);
     }
 
+    // ---- Main breaker import cap (owner 2026-12-23: the car first, the battery takes the rest) ----
+
+    /// A Charge block takes at most the cap less the block's load net of PV, never below 0
+    #[test]
+    fn sim_charge_stays_under_the_import_cap() {
+        let b = BatteryParams {
+            max_import_kw: Some(10.0),
+            ..battery()
+        };
+        // 10 kW for 15 min = 2.5 kWh, house 1 kWh: 1.5 kWh for the battery (not 7.5)
+        let o = simulate_block(
+            PlanMode::Charge,
+            20.0,
+            &pblock(0, 2.0, 1.0, 1.0, 0.0),
+            0.0,
+            &b,
+        );
+        assert!(approx(o.battery_charge_kwh, 1.5), "{o:?}");
+        assert!(approx(o.grid_import_kwh, 2.5), "{o:?}");
+        // PV 0.5 kWh adds its room
+        let o = simulate_block(
+            PlanMode::Charge,
+            20.0,
+            &pblock(0, 2.0, 1.0, 1.0, 0.5),
+            0.0,
+            &b,
+        );
+        assert!(approx(o.battery_charge_kwh, 2.0), "{o:?}");
+        // The house alone over the cap: nothing for the battery
+        let o = simulate_block(
+            PlanMode::Charge,
+            20.0,
+            &pblock(0, 2.0, 1.0, 3.0, 0.0),
+            0.0,
+            &b,
+        );
+        assert!(approx(o.battery_charge_kwh, 0.0), "{o:?}");
+        // A cap above max_charge_kw changes nothing
+        let wide = BatteryParams {
+            max_import_kw: Some(100.0),
+            ..battery()
+        };
+        let o = simulate_block(
+            PlanMode::Charge,
+            20.0,
+            &pblock(0, 2.0, 1.0, 1.0, 0.0),
+            0.0,
+            &wide,
+        );
+        assert!(approx(o.battery_charge_kwh, 7.5), "{o:?}");
+    }
+
+    /// Night with 16 cheap blocks (cheapest first) then an expensive morning: the plan charges
+    fn cheap_night() -> Vec<PlanBlock> {
+        (0..48)
+            .map(|i| {
+                let buy = if i < 16 { 1.0 + 0.1 * i as f32 } else { 8.0 };
+                pblock(i, buy, buy - 0.5, 0.25, 0.0)
+            })
+            .collect()
+    }
+
+    /// The plan's grid charge per block never exceeds the cap less the expected load, and the
+    /// cap costs no energy when the cheap blocks have room for it
+    #[test]
+    fn the_import_cap_limits_the_planned_charge() {
+        let free = plan(
+            &cheap_night(),
+            20.0,
+            chrono_tz::Europe::Prague,
+            &battery(),
+            &WinterReserveParams::default(),
+        );
+        let b = BatteryParams {
+            max_import_kw: Some(21.12),
+            ..battery()
+        };
+        let capped = plan(
+            &cheap_night(),
+            20.0,
+            chrono_tz::Europe::Prague,
+            &b,
+            &WinterReserveParams::default(),
+        );
+        // 21.12 kW × 0.25 h − 0.25 kWh house = 5.03 kWh per block (7.5 without the cap)
+        let room = 21.12 * 0.25 - 0.25;
+        assert!(
+            free.blocks
+                .iter()
+                .any(|p| p.outcome.battery_charge_kwh > room + 1.0)
+        );
+        for p in &capped.blocks {
+            assert!(
+                p.outcome.battery_charge_kwh <= room + 1e-3,
+                "{} charges {}",
+                p.start,
+                p.outcome.battery_charge_kwh
+            );
+        }
+        let charged = |plan: &Plan| -> f32 {
+            plan.blocks
+                .iter()
+                .map(|p| p.outcome.battery_charge_kwh)
+                .sum()
+        };
+        assert!(
+            (charged(&free) - charged(&capped)).abs() < 0.5,
+            "free {} capped {}",
+            charged(&free),
+            charged(&capped)
+        );
+        // The cheapest block charges at the full room either way
+        assert!(approx(free.blocks[0].outcome.battery_charge_kwh, 7.5));
+        assert!(approx(capped.blocks[0].outcome.battery_charge_kwh, room));
+    }
+
+    /// No limit: the plan is the one without the cap, and a measured load raises nothing
+    #[test]
+    fn no_import_limit_leaves_the_plan_unchanged() {
+        let blocks = cheap_night();
+        let free = plan(
+            &blocks,
+            20.0,
+            chrono_tz::Europe::Prague,
+            &battery(),
+            &WinterReserveParams::default(),
+        );
+        let wide = BatteryParams {
+            max_import_kw: Some(1000.0),
+            ..battery()
+        };
+        let nan = BatteryParams {
+            max_import_kw: Some(f32::NAN),
+            ..battery()
+        };
+        for b in [wide, nan] {
+            let p = plan(
+                &blocks,
+                20.0,
+                chrono_tz::Europe::Prague,
+                &b,
+                &WinterReserveParams::default(),
+            );
+            assert!(
+                p.blocks
+                    .iter()
+                    .zip(&free.blocks)
+                    .all(|(a, c)| a.mode == c.mode)
+            );
+            for (a, c) in p.blocks.iter().zip(&free.blocks) {
+                assert!(approx(
+                    a.outcome.battery_charge_kwh,
+                    c.outcome.battery_charge_kwh
+                ));
+            }
+        }
+        assert_eq!(head_load_raise_kwh(&blocks[0], &battery(), Some(25.0)), 0.0);
+        // The live wrapper without a grid limit: one plan, full-power head charge
+        let prices = cheap_prices();
+        let ctl = ControlConfig {
+            min_mode_change_interval_secs: 60,
+            ..control()
+        };
+        let s = strategy();
+        let eval = s.evaluate(&ctx(&prices, 0, &ctl, 20.0));
+        assert!(
+            approx(eval.energy_flows.battery_charge_kwh, 7.5),
+            "{eval:?}"
+        );
+    }
+
+    fn cheap_prices() -> Vec<TimeBlockPrice> {
+        cheap_night()
+            .iter()
+            .map(|b| TimeBlockPrice {
+                hdo_low_tariff: None,
+                buy_price_czk_per_kwh: None,
+                block_start: b.start,
+                duration_minutes: 15,
+                price_czk_per_kwh: b.buy_czk,
+                effective_price_czk_per_kwh: b.buy_czk,
+                spot_sell_price_czk_per_kwh: Some(b.sell_czk),
+            })
+            .collect()
+    }
+
+    /// A car starts in a grid charge block: the measured load leaves less under the cap, the head
+    /// call replans (once the plan is a minute old), the head block charges what is left, and the
+    /// rest moves to later cheap blocks
+    #[test]
+    fn a_car_in_a_charge_block_replans_and_moves_the_rest_later() {
+        let prices = cheap_prices();
+        let ctl = ControlConfig {
+            min_mode_change_interval_secs: 60,
+            ..control()
+        };
+        let mut s = strategy();
+        let limit = |kw: f32| fluxion_types::GridImportLimit {
+            cap_kw: 33.0,
+            measured_net_load_kw: Some(kw),
+        };
+        let with = |load_kw: f32| super::super::EvaluationContext {
+            grid_limit: Some(limit(load_kw)),
+            ..ctx(&prices, 0, &ctl, 50.0)
+        };
+        // Quiet house: the cap leaves 32 kW, the battery takes its 30 kW
+        let eval = s.evaluate(&with(1.0));
+        assert_eq!(eval.mode, inverter_mode(PlanMode::Charge));
+        assert!(
+            approx(eval.energy_flows.battery_charge_kwh, 7.5),
+            "{eval:?}"
+        );
+        let before = s.cache.lock().unwrap().as_ref().unwrap().plan.clone();
+        assert_eq!(s.plan_count.load(Ordering::Relaxed), 1);
+        // A car starts (25 kW measured) right after the plan: held for a minute
+        s.evaluate(&with(25.0));
+        assert_eq!(s.plan_count.load(Ordering::Relaxed), 1);
+        // A spike that is gone at the next read (a meter poll ahead of the battery power's)
+        // does not replan, even on an older plan
+        s.clock = || base() + Duration::minutes(6) + Duration::seconds(10);
+        s.evaluate(&with(1.0));
+        s.clock = || base() + Duration::minutes(6) + Duration::seconds(20);
+        s.evaluate(&with(6.0));
+        s.clock = || base() + Duration::minutes(6) + Duration::seconds(25);
+        s.evaluate(&with(1.0));
+        s.clock = || base() + Duration::minutes(6) + Duration::seconds(35);
+        s.evaluate(&with(6.0));
+        s.clock = || base() + Duration::minutes(6) + Duration::seconds(40);
+        s.evaluate(&with(1.0));
+        assert_eq!(s.plan_count.load(Ordering::Relaxed), 1);
+        // The car again: out of the band, but not yet for 30 s
+        s.clock = || base() + Duration::minutes(6) + Duration::seconds(45);
+        s.evaluate(&with(25.0));
+        s.clock = || base() + Duration::minutes(7);
+        s.evaluate(&with(25.0));
+        assert_eq!(s.plan_count.load(Ordering::Relaxed), 1);
+        // 35 s out of the band and the plan two minutes old: replanned with the measured load
+        s.clock = || base() + Duration::minutes(7) + Duration::seconds(20);
+        let eval = s.evaluate(&with(25.0));
+        assert_eq!(s.plan_count.load(Ordering::Relaxed), 2);
+        // 33 kW − 25 kW = 8 kW for the battery: 2 kWh in the block
+        assert!(
+            approx(eval.energy_flows.battery_charge_kwh, 2.0),
+            "{eval:?}"
+        );
+        let after = s.cache.lock().unwrap().as_ref().unwrap().plan.clone();
+        assert!(approx(after.blocks[0].outcome.battery_charge_kwh, 2.0));
+        let later = |plan: &Plan| -> f32 {
+            plan.blocks[1..]
+                .iter()
+                .map(|p| p.outcome.battery_charge_kwh)
+                .sum()
+        };
+        // The 5.5 kWh the head block cannot take are planned later
+        assert!(
+            (later(&after) - later(&before) - 5.5).abs() < 0.5,
+            "before {} after {}",
+            later(&before),
+            later(&after)
+        );
+        // A small change of the load does not replan
+        s.clock = || base() + Duration::minutes(9);
+        s.evaluate(&with(25.8));
+        assert_eq!(s.plan_count.load(Ordering::Relaxed), 2);
+        // The car stops: replanned once that holds, the head block charges at full power again
+        s.evaluate(&with(0.5));
+        assert_eq!(s.plan_count.load(Ordering::Relaxed), 2);
+        s.clock = || base() + Duration::minutes(10);
+        let eval = s.evaluate(&with(0.5));
+        assert_eq!(s.plan_count.load(Ordering::Relaxed), 3);
+        assert!(
+            approx(eval.energy_flows.battery_charge_kwh, 7.5),
+            "{eval:?}"
+        );
+    }
+
     /// Seed the cache with one hand-made entry for block 0 (fresh, with the current horizon).
     fn seed(s: &WinterReserveStrategy, blocks: &[TimeBlockPrice], entry: PlannedBlock) {
         let fingerprint =
@@ -3793,6 +4221,8 @@ mod tests {
             price_fingerprint: fingerprint,
             min_soc_pct: control().min_battery_soc,
             direction,
+            head_raise_kwh: 0.0,
+            max_import_kw: None,
         });
     }
 
@@ -5194,6 +5624,7 @@ mod force_discharge_gate_tests {
             force_discharge_enabled,
             hold_pv_to_battery: false,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 
@@ -5297,6 +5728,7 @@ mod keep_rule_tests {
             force_discharge_enabled: false,
             hold_pv_to_battery: false,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 
@@ -5775,6 +6207,7 @@ mod h30_tests {
             force_discharge_enabled: false,
             hold_pv_to_battery: false,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 
@@ -5988,6 +6421,7 @@ mod h33_tests {
             hold_pv_to_battery: false,
             min_charge_kwh: 0.0,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 
@@ -6435,6 +6869,7 @@ mod owner_fixed_buy_tests {
             hold_pv_to_battery: false,
             min_charge_kwh: 0.0,
             charge_cost_czk_per_kwh: charge_cost,
+            max_import_kw: None,
         }
     }
 
@@ -6900,6 +7335,7 @@ mod cautious_pv_tests {
             timezone: Some(tz),
             user_levers: None,
             cautious_pv,
+            grid_limit: None,
         }
     }
 
@@ -7178,6 +7614,7 @@ mod soc_bounds_tests {
             hold_pv_to_battery: false,
             min_charge_kwh: 0.0,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 
@@ -7273,6 +7710,7 @@ mod reversal_tests {
             hold_pv_to_battery: false,
             min_charge_kwh: 0.5,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 
@@ -7636,7 +8074,7 @@ mod reversal_tests {
     /// block) on the `marginal_charge` horizon at 16:00 UTC, replanned at 16:05
     fn replan_head(s: &WinterReserveStrategy, battery: &BatteryParams) -> (PlanMode, Replan) {
         let now = Utc.with_ymd_and_hms(2026, 11, 5, 16, 5, 0).unwrap();
-        let (entry, replan) = s.entry_for(now, &marginal_charge(), 25.0, TZ, battery, true, 1);
+        let (entry, replan) = s.entry_for(now, &marginal_charge(), 25.0, TZ, battery, true, 1, 0.0);
         (entry.mode, replan.expect("a head replan"))
     }
 
@@ -7658,7 +8096,7 @@ mod reversal_tests {
         let t0 = Utc.with_ymd_and_hms(2026, 11, 5, 15, 50, 0).unwrap();
         let mut previous = vec![block_at(t0 - Duration::minutes(5), 9.0, 9.0, 0.0, 0.0)];
         previous.extend(marginal_charge());
-        let (head, first) = s.entry_for(t0, &previous, 35.0, TZ, &b, true, 0);
+        let (head, first) = s.entry_for(t0, &previous, 35.0, TZ, &b, true, 0, 0.0);
         assert_eq!(
             head.mode,
             PlanMode::Export,
@@ -7695,6 +8133,8 @@ mod reversal_tests {
             price_fingerprint: 0,
             min_soc_pct: b.min_soc_pct,
             direction: ForceDirection::Exporting,
+            head_raise_kwh: 0.0,
+            max_import_kw: None,
         });
         let (mode, replan) = replan_head(&s, &b);
         assert_ne!(mode, PlanMode::Charge, "{}", letters(&modes(&replan.plan)));
@@ -7706,7 +8146,7 @@ mod reversal_tests {
         assert_eq!(replan.start_direction, ForceDirection::None);
         assert_eq!(mode, PlanMode::Charge);
         let s = strategy(0.0);
-        s.entry_for(t0, &previous, 35.0, TZ, &b, true, 0);
+        s.entry_for(t0, &previous, 35.0, TZ, &b, true, 0, 0.0);
         assert_eq!(replan_head(&s, &b).0, PlanMode::Charge);
     }
 
@@ -7723,6 +8163,17 @@ mod reversal_tests {
         assert_eq!(json["current"], "Hold");
         assert_eq!(json["start_direction"], "Exporting");
         assert_eq!(json["blocks"].as_array().unwrap().len(), horizon.len());
+        // The plan's own decision rides along for diagnostics
+        let first = &json["blocks"][0];
+        assert_eq!(
+            first["planned_mode"],
+            serde_json::to_value(replan.plan.blocks[0].mode).unwrap()
+        );
+        assert!(first["planned_charge_kwh"].is_number());
+        assert!(first["planned_soc_end_pct"].is_number());
+        // A dump block still reads back as the planner input
+        let back: PlanBlock = serde_json::from_value(first.clone()).unwrap();
+        assert_eq!(back, horizon[0]);
     }
 }
 
@@ -7883,6 +8334,7 @@ mod continuity_tests {
             hold_pv_to_battery: false,
             min_charge_kwh: min_charge_kwh(10.0, 300),
             charge_cost_czk_per_kwh: Some(4.58),
+            max_import_kw: None,
         }
     }
 
@@ -9154,6 +9606,7 @@ mod continuity_tests {
                 timezone: Some(TZ),
                 user_levers: Some(levers),
                 cautious_pv: None,
+                grid_limit: None,
             };
             WinterReserveStrategy::new(true, params.clone())
                 .horizon_blocks(&context)
@@ -9400,6 +9853,7 @@ mod low_tariff_fill_tests {
             hold_pv_to_battery: false,
             min_charge_kwh: 0.0,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 
@@ -9446,6 +9900,7 @@ mod low_tariff_fill_tests {
             timezone: Some(PRAGUE),
             user_levers: levers,
             cautious_pv: None,
+            grid_limit: None,
         };
         WinterReserveStrategy::new(true, params).horizon_blocks(&context)
     }
@@ -9876,6 +10331,7 @@ mod low_tariff_fill_tests {
             timezone: Some(PRAGUE),
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         };
         s.evaluate(&context)
     }

@@ -170,6 +170,7 @@ mod tests {
             hold_pv_to_battery: false,
             min_charge_kwh: 0.0,
             charge_cost_czk_per_kwh: None,
+            max_import_kw: None,
         }
     }
 

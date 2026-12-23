@@ -31,6 +31,7 @@ pub struct MobileStateResponse {
     pub mode: String,
     pub mode_reason: String,
     pub solar_w: f32,
+    /// Net grid power (W): positive = import from the grid, negative = export
     pub grid_w: f32,
     pub load_w: f32,
     pub battery_w: f32,

@@ -181,6 +181,7 @@ fn test_v2_prefers_later_cheaper_blocks_over_early_expensive() {
             timezone: None,
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         };
 
         let eval = v2_strategy.evaluate(&context);
@@ -290,6 +291,7 @@ fn test_price_tolerance_filters_expensive_runs() {
         timezone: None,
         user_levers: None,
         cautious_pv: None,
+        grid_limit: None,
     };
 
     let strict_eval = strict_strategy.evaluate(&context);

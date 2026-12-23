@@ -272,6 +272,7 @@ fn simulate_winter_adaptive(
             timezone: None,
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         };
 
         let evaluation = strategy.evaluate(&context);

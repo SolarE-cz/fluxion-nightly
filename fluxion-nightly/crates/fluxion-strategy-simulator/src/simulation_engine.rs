@@ -369,6 +369,7 @@ impl SimulationEngine {
                 timezone: None,
                 user_levers: None,
                 cautious_pv: None,
+                grid_limit: None,
             };
 
             // Get strategy and evaluate

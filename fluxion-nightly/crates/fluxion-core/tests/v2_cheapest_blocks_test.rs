@@ -183,6 +183,7 @@ fn test_v2_waits_for_cheapest_blocks() {
             timezone: None,
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         };
 
         let eval = v1_strategy.evaluate(&context);
@@ -226,6 +227,7 @@ fn test_v2_waits_for_cheapest_blocks() {
             timezone: None,
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         };
 
         let eval = v2_strategy.evaluate(&context);

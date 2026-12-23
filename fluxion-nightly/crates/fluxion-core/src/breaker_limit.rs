@@ -166,6 +166,115 @@ impl BreakerLimiter {
     }
 }
 
+/// Import cap (kW, three-phase total) of a three-phase main breaker of `breaker_a` amps
+#[must_use]
+pub fn import_cap_kw(breaker_a: f32) -> f32 {
+    3.0 * breaker_a * WATTS_PER_AMP / 1000.0
+}
+
+/// Main breaker limit (A) the planner plans with: `control.main_breaker_a` when > 0, else the
+/// inverter's own `main_breaker_current_limit` when it reads (set at commissioning, the normal
+/// source). `None`: no limit known, grid charges are planned at full power.
+#[must_use]
+pub fn planner_breaker_a(configured_a: Option<u32>, inverter_a: Option<f32>) -> Option<f32> {
+    match configured_a.filter(|a| *a > 0) {
+        Some(a) => Some(a as f32),
+        None => inverter_a.filter(|a| a.is_finite() && *a > 0.0),
+    }
+}
+
+/// Load of the site without the batteries (W) as the guard sees it: the import of the worst phase
+/// × 3 (see [`headroom_w`]) less the battery charge (`battery_charge_w`, positive = charge, every
+/// battery on the meter). The battery charge is symmetric, so this is what the breaker leaves no
+/// room for. `None` without the total import.
+#[must_use]
+pub fn measured_net_load_w(
+    breaker_a: f32,
+    import_w: Option<f32>,
+    phase_import_w: Option<[f32; 3]>,
+    battery_charge_w: f32,
+) -> Option<f32> {
+    let headroom = headroom_w(breaker_a, import_w, phase_import_w)?;
+    let battery_charge_w = if battery_charge_w.is_finite() {
+        battery_charge_w
+    } else {
+        0.0
+    };
+    Some(3.0 * breaker_a * WATTS_PER_AMP - headroom - battery_charge_w)
+}
+
+/// The site's grid import limit for the planner, from the configuration and the last state reads
+/// (`(inverter state, read at)` per inverter). The limit and the grid meter come from the first
+/// inverter that has a limit (one meter per site). The battery charge behind that meter is the
+/// balance import − export + PV − house load when the house load reads (it counts the batteries of
+/// a parallel pair's slave, which `battery_power_w` leaves out), else its battery power with the
+/// read-only parallel units'; the other inverters add their battery power. A read older than
+/// [`MAX_READ_AGE_SECS`] measures nothing.
+pub fn planner_grid_limit<'a>(
+    configured_a: Option<u32>,
+    states: impl IntoIterator<Item = (&'a crate::GenericInverterState, DateTime<Utc>)>,
+    now: DateTime<Utc>,
+) -> Option<fluxion_types::GridImportLimit> {
+    let states: Vec<_> = states.into_iter().collect();
+    let (breaker_a, meter) = match planner_breaker_a(configured_a, None) {
+        Some(a) => (a, states.first().copied()),
+        None => states.iter().find_map(|(state, at)| {
+            planner_breaker_a(None, state.main_breaker_limit_a).map(|a| (a, Some((*state, *at))))
+        })?,
+    };
+    let own_battery_w = |s: &crate::GenericInverterState| {
+        s.battery_power_w + s.extra_battery_power_w.unwrap_or_default()
+    };
+    let measured_net_load_kw = meter
+        .filter(|(_, at)| now - *at <= Duration::seconds(MAX_READ_AGE_SECS))
+        .and_then(|(m, _)| {
+            let behind_meter_w = match m.house_load_w.filter(|w| w.is_finite()) {
+                Some(house_w) => {
+                    m.grid_import_or_net_w() - m.grid_export_or_net_w() + m.pv_power_w - house_w
+                }
+                None => own_battery_w(m),
+            };
+            let others_w: f32 = states
+                .iter()
+                .filter(|(s, _)| !std::ptr::eq(*s, m))
+                .map(|(s, _)| own_battery_w(s))
+                .sum();
+            measured_net_load_w(
+                breaker_a,
+                m.grid_import_w,
+                m.grid_phase_import_w,
+                behind_meter_w + others_w,
+            )
+        })
+        .map(|w| w / 1000.0);
+    log_planner_limit(breaker_a, configured_a.is_some_and(|a| a > 0));
+    Some(fluxion_types::GridImportLimit {
+        cap_kw: import_cap_kw(breaker_a),
+        measured_net_load_kw,
+    })
+}
+
+/// INFO when the planner's breaker limit or its source changes (the inverter's setting is the
+/// normal source, owner 2026-12-23: no WARN)
+fn log_planner_limit(breaker_a: f32, configured: bool) {
+    static LOGGED: parking_lot::Mutex<Option<(u32, bool)>> = parking_lot::Mutex::new(None);
+    let key = (breaker_a.to_bits(), configured);
+    let mut logged = LOGGED.lock();
+    if *logged != Some(key) {
+        *logged = Some(key);
+        tracing::info!(
+            "Planner: grid charges planned under the main breaker, {} A from {} = {:.2} kW less the expected load",
+            breaker_a,
+            if configured {
+                "control.main_breaker_a"
+            } else {
+                "the inverter's main_breaker_current_limit"
+            },
+            import_cap_kw(breaker_a)
+        );
+    }
+}
+
 fn round_down(w: f32) -> i32 {
     let w = w.max(0.0) as i32;
     w - w % POWER_STEP_W
@@ -178,6 +287,70 @@ mod tests {
 
     fn t(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    }
+
+    #[test]
+    fn planner_limit_prefers_the_option_then_the_inverter() {
+        assert_eq!(planner_breaker_a(None, None), None);
+        assert_eq!(planner_breaker_a(Some(0), Some(f32::NAN)), None);
+        assert_eq!(planner_breaker_a(Some(0), Some(32.0)), Some(32.0));
+        assert_eq!(planner_breaker_a(Some(50), Some(32.0)), Some(50.0));
+        assert!((import_cap_kw(50.0) - 33.0).abs() < 1e-4);
+        assert!((import_cap_kw(32.0) - 21.12).abs() < 1e-4);
+    }
+
+    #[test]
+    fn measured_net_load_is_the_worst_phase_less_the_battery() {
+        // 20 kW import, 12 kW of it on L1 (36 kW worst × 3); the battery charges 9 kW
+        let load = measured_net_load_w(
+            50.0,
+            Some(20_000.0),
+            Some([12_000.0, 4_000.0, 4_000.0]),
+            9_000.0,
+        );
+        assert_eq!(load, Some(27_000.0));
+        // No phases: the total
+        assert_eq!(
+            measured_net_load_w(50.0, Some(20_000.0), None, 9_000.0),
+            Some(11_000.0)
+        );
+        assert_eq!(measured_net_load_w(50.0, None, None, 0.0), None);
+    }
+
+    #[test]
+    fn planner_grid_limit_reads_the_meter_of_the_limited_inverter() {
+        let now = t(1000);
+        let state = crate::GenericInverterState {
+            main_breaker_limit_a: Some(50.0),
+            grid_import_w: Some(25_000.0),
+            battery_power_w: 10_000.0,
+            ..Default::default()
+        };
+        let limit = planner_grid_limit(None, [(&state, t(990))], now).unwrap();
+        assert!((limit.cap_kw - 33.0).abs() < 1e-4);
+        assert_eq!(limit.measured_net_load_kw, Some(15.0));
+        // A pair: the master's battery power is its half; the house load (with the slave's
+        // battery counted) gives the whole charge by the balance: 25 kW import, 5 kW house
+        let pair = crate::GenericInverterState {
+            house_load_w: Some(5_000.0),
+            grid_export_w: Some(0.0),
+            ..state.clone()
+        };
+        let limit = planner_grid_limit(None, [(&pair, t(990))], now).unwrap();
+        assert_eq!(limit.measured_net_load_kw, Some(5.0));
+        // An old read measures nothing; the limit stays
+        let limit = planner_grid_limit(None, [(&state, t(900))], now).unwrap();
+        assert_eq!(limit.measured_net_load_kw, None);
+        // The option wins
+        let limit = planner_grid_limit(Some(32), [(&state, t(990))], now).unwrap();
+        assert!((limit.cap_kw - 21.12).abs() < 1e-4);
+        // No limit anywhere
+        let unlimited = crate::GenericInverterState::default();
+        assert_eq!(planner_grid_limit(None, [(&unlimited, t(990))], now), None);
+        assert_eq!(
+            planner_grid_limit(Some(0), [(&unlimited, t(990))], now),
+            None
+        );
     }
 
     #[test]

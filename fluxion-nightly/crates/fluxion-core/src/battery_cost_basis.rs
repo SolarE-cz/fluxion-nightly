@@ -534,14 +534,8 @@ pub fn site_sample(
         .filter(|(slave, _)| !slave)
         .map(|(_, s)| *s)
         .collect();
-    let import_w: f32 = meter
-        .iter()
-        .map(|s| s.grid_import_w.unwrap_or((-s.grid_power_w).max(0.0)))
-        .sum();
-    let export_w: f32 = meter
-        .iter()
-        .map(|s| s.grid_export_w.unwrap_or(s.grid_power_w.max(0.0)))
-        .sum();
+    let import_w: f32 = meter.iter().map(|s| s.grid_import_or_net_w()).sum();
+    let export_w: f32 = meter.iter().map(|s| s.grid_export_or_net_w()).sum();
     let live_limit_w: Option<f32> = meter
         .iter()
         .map(|s| s.export_limit_w.map(|w| w as f32))

@@ -261,6 +261,7 @@ fn compare_strategies() {
             timezone: None,
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         };
 
         let evaluation = winter_strategy.evaluate(&context);

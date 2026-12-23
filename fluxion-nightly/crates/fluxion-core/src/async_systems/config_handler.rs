@@ -371,6 +371,14 @@ pub fn config_event_handler(mut params: ConfigEventParams) {
                     .as_ref()
                     .and_then(|t| t.cost_czk_per_kwh()),
                 solar.cautious_pv,
+                crate::breaker_limit::planner_grid_limit(
+                    params.system_config.control_config.main_breaker_a,
+                    params
+                        .inverter_raw_state_query
+                        .iter()
+                        .map(|r| (&r.state, r.last_updated)),
+                    chrono::Utc::now(),
+                ),
             );
             // Brief H38: no planner moves until the house-load profile has MIN_HOUSE_LOAD_DAYS
             if let Some(days) = params.warmup_log.observe(
@@ -561,6 +569,14 @@ pub fn user_control_event_handler(mut params: UserControlEventParams) {
                     .as_ref()
                     .and_then(|t| t.cost_czk_per_kwh()),
                 solar.cautious_pv,
+                crate::breaker_limit::planner_grid_limit(
+                    params.system_config.control_config.main_breaker_a,
+                    params
+                        .inverter_raw_state_query
+                        .iter()
+                        .map(|r| (&r.state, r.last_updated)),
+                    chrono::Utc::now(),
+                ),
             );
             // Brief H38: no planner moves until the house-load profile has MIN_HOUSE_LOAD_DAYS
             if let Some(days) = params.warmup_log.observe(

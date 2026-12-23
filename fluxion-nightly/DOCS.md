@@ -420,9 +420,10 @@ under the breaker itself, from the grid meter.
 
 1. `control.main_breaker_a`, when above 0 (an override, INFO in the log);
 2. the inverter's own setting `number.<control prefix>_main_breaker_current_limit`, when it reads
-   (WARN in the log naming it, once and whenever it changes). Once read, the value stays in use
-   while the entity does not read, so the protection is not dropped in the middle of a charge.
-   Set the right breaker on the inverter and this is the only knob;
+   (INFO in the log naming it, once and whenever it changes). It is set at commissioning, so this
+   is the normal source. Once read, the value stays in use while the entity does not read, so the
+   protection is not dropped in the middle of a charge. Set the right breaker on the inverter and
+   this is the only knob;
 3. neither: no limit. A Force Charge then WARNs once that it pushes its power open loop.
 
 **How the charge is limited:**
@@ -455,9 +456,18 @@ once and the second cut follows 30 s later: about 60 s in the worst case. A 3×5
 Configure), e.g. to 5 s, if the inverter link copes; FluxION cannot read the meter faster than the
 integration polls it.
 
-It limits only the battery. Cars and the house alone can still overload the breaker. The planner
-does not know the limit and still plans with `max_battery_charge_rate_kw`, so a night with cars
-charging may end at a lower SOC than planned. The option has no effect on the EEPROM mode writes.
+It limits only the battery: the cars come first, and FluxION never controls a wallbox. Cars and the
+house alone can still overload the breaker. The option has no effect on the EEPROM mode writes.
+
+**The planner knows the limit** (any site with a limit from the list above, direct VPP or not).
+The Winter Reserve planner plans each grid charge block with at most the limit less the block's
+expected house load net of PV (never below 0), instead of the full `max_battery_charge_rate_kw`.
+In the current block it also uses the measured load of the site without the batteries (the worst
+phase × 3 less the battery charge, cars included), when that is above the forecast: when a car
+starts and the measured load stays more than 1.5 kW from what the plan has for 30 s (at most one
+such replan a minute), it replans, so the energy the battery cannot take now moves to later cheap
+blocks instead of being lost. A load forecast with the cars is not there yet: later blocks are
+planned with the house-load forecast.
 There the inverter has its own `main_breaker_current_limit`, but do not rely on it: on an X3-Ultra
 pair set to 50 A, a Force Charge started by hand drew 45.7 kW within a few seconds (2026-12-23,
 ended after 7 s, so whether it would have settled is not known).

@@ -249,6 +249,32 @@ pub struct GenericInverterState {
     pub bus_voltage_v: Option<f32>,
 }
 
+impl GenericInverterState {
+    /// Grid import (W, ≥ 0): the import sensor (`grid_import_w`) when it reads, else the import
+    /// side of `grid_power_w` by this trait's sign (positive = export). SolaX maps `grid_power_w`
+    /// to `grid_import` (positive = import), so its readers must not use it raw: the import and
+    /// export sensors decide.
+    #[must_use]
+    pub fn grid_import_or_net_w(&self) -> f32 {
+        self.grid_import_w.unwrap_or((-self.grid_power_w).max(0.0))
+    }
+
+    /// Grid export (W, ≥ 0): the export sensor (`grid_export_w`) when it reads, else the export
+    /// side of `grid_power_w` by this trait's sign (positive = export)
+    #[must_use]
+    pub fn grid_export_or_net_w(&self) -> f32 {
+        self.grid_export_w.unwrap_or(self.grid_power_w.max(0.0))
+    }
+
+    /// Net grid power (W): positive = import from the grid, negative = export, from the import
+    /// and export sensors (see [`Self::grid_import_or_net_w`]). The sign the web UI and the
+    /// mobile app show ("power from the grid").
+    #[must_use]
+    pub fn grid_net_import_w(&self) -> f32 {
+        self.grid_import_or_net_w() - self.grid_export_or_net_w()
+    }
+}
+
 /// Generic data source for reading inverter state
 /// Business logic uses this trait, never knows about HA/Modbus details
 #[async_trait]
@@ -691,4 +717,31 @@ pub trait ConsumptionHistoryDataSource: Send + Sync {
 
     /// Get data source name for logging
     fn name(&self) -> &str;
+}
+
+#[cfg(test)]
+mod grid_sign_tests {
+    use super::GenericInverterState;
+
+    #[test]
+    fn the_import_and_export_sensors_decide_the_grid_sign() {
+        // SolaX: grid_power_w is `grid_import` (positive = import), the sensors are read too
+        let solax = |import: f32, export: f32| GenericInverterState {
+            grid_power_w: import,
+            grid_import_w: Some(import),
+            grid_export_w: Some(export),
+            ..Default::default()
+        };
+        assert_eq!(solax(5_000.0, 0.0).grid_net_import_w(), 5_000.0);
+        assert_eq!(solax(0.0, 3_000.0).grid_net_import_w(), -3_000.0);
+        assert_eq!(solax(0.0, 3_000.0).grid_import_or_net_w(), 0.0);
+        assert_eq!(solax(0.0, 3_000.0).grid_export_or_net_w(), 3_000.0);
+        // No sensors: grid_power_w by the trait's sign (positive = export)
+        let signed = |w: f32| GenericInverterState {
+            grid_power_w: w,
+            ..Default::default()
+        };
+        assert_eq!(signed(2_000.0).grid_net_import_w(), -2_000.0);
+        assert_eq!(signed(-1_500.0).grid_net_import_w(), 1_500.0);
+    }
 }

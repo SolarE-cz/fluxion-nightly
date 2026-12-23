@@ -408,6 +408,7 @@ pub struct InverterData {
     pub battery_temperature_c: f32,
 
     // Grid
+    /// Net grid power (W): positive = import from the grid, negative = export
     pub grid_power_w: f32,
     pub grid_voltage_v: f32,
     pub grid_frequency_hz: f32,
@@ -815,7 +816,7 @@ fn build_dashboard_response(
                 battery_temperature_c: battery.map(|b| b.temperature_c).unwrap_or(0.0),
 
                 // Grid
-                grid_power_w: grid.map(|g| g.export_power_w as f32).unwrap_or(0.0),
+                grid_power_w: grid.map(|g| g.net_import_w as f32).unwrap_or(0.0),
                 grid_voltage_v: grid.map(|g| g.grid_voltage_v).unwrap_or(0.0),
                 grid_frequency_hz: grid.map(|g| g.grid_frequency_hz).unwrap_or(0.0),
 

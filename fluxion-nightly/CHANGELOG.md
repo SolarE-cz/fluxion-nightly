@@ -10,6 +10,32 @@ track what changes have been documented. Last edit: commit `b091720` (2026-12-17
 
 ## [Unreleased]
 
+## [0.2.88] - 2026-12-23
+
+### Added
+
+- The Winter Reserve planner knows the main breaker. Every site with a limit (`control.main_breaker_a`,
+  else the inverter's `main_breaker_current_limit`) plans each grid charge block with at most
+  3 × breaker A × 220 V less the block's expected load net of PV, never below 0, instead of the full
+  `max_battery_charge_rate_kw`. In the current block the measured load of the site without the
+  batteries (worst phase × 3 less the battery charge, cars included) replaces the forecast when it is
+  higher; when it stays more than 1.5 kW from what the plan has for 30 s (at most one such replan a
+  minute), the planner replans, so the energy the battery cannot take while a car charges moves to later
+  cheap blocks instead of being lost. The car comes first; FluxION does not control wallboxes.
+
+### Fixed
+
+- Grid power in the web UI (dashboard, live data, compact export `grid_pwr`), the mobile app
+  (`grid_w`) and the adapter's state log line: SolaX's `grid_power_w` is its `grid_import` sensor
+  (positive = import, never negative), but it was stored as the export power and shown raw, so an
+  export showed as 0 W. It is now the net grid power from the import and export sensors, positive =
+  import ("power from the grid", the UI's and the app's convention), negative = export.
+
+### Changed
+
+- The main breaker limit read from the inverter's `main_breaker_current_limit` is logged at INFO,
+  not WARN: it is set at commissioning and is the normal source. No limit at all still WARNs.
+
 ## [0.2.87] - 2026-12-23
 
 ### Added

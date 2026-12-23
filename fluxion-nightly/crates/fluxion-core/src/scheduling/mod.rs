@@ -25,7 +25,7 @@ use fluxion_types::config::{ControlConfig, Currency, PricingConfig};
 use fluxion_types::inverter::InverterOperationMode;
 use fluxion_types::pricing::{PriceAnalysis, TimeBlockPrice};
 use fluxion_types::scheduling::{OperationSchedule, ScheduledMode};
-use fluxion_types::{CautiousPvSignal, UserControlState, UserLevers};
+use fluxion_types::{CautiousPvSignal, GridImportLimit, UserControlState, UserLevers};
 use std::collections::HashSet;
 use tracing::{debug, info, warn};
 
@@ -336,6 +336,7 @@ pub fn generate_schedule_with_optimizer(
     user_levers: Option<&UserLevers>,
     battery_charge_cost_czk_per_kwh: Option<f32>,
     cautious_pv: Option<CautiousPvSignal>,
+    grid_limit: Option<GridImportLimit>,
 ) -> OperationSchedule {
     if time_block_prices.is_empty() {
         info!("Cannot generate schedule from empty price data");
@@ -455,6 +456,7 @@ pub fn generate_schedule_with_optimizer(
             planner_min_soc_pct,
             battery_charge_cost_czk_per_kwh,
             cautious_pv,
+            grid_limit,
         );
 
         let decision = plugin_manager.evaluate(&request);
@@ -605,6 +607,7 @@ pub fn generate_schedule_with_optimizer(
             planner_min_soc_pct,
             battery_charge_cost_czk_per_kwh,
             cautious_pv,
+            grid_limit,
         );
 
         // Get decision from plugin manager
@@ -1174,6 +1177,7 @@ fn create_evaluation_request(
     planner_min_soc_pct: Option<f32>,
     battery_charge_cost_czk_per_kwh: Option<f32>,
     cautious_pv: Option<CautiousPvSignal>,
+    grid_limit: Option<GridImportLimit>,
 ) -> EvaluationRequest {
     EvaluationRequest {
         block: PriceBlock {
@@ -1220,6 +1224,7 @@ fn create_evaluation_request(
         user_levers: user_levers.copied(),
         planner_min_soc_pct,
         cautious_pv,
+        grid_limit,
     }
 }
 
@@ -1400,6 +1405,7 @@ mod tests {
                 mae_pct: 39.0,
                 cautious: true,
             }),
+            None,
         );
 
         let requests = plugin.requests.lock().unwrap();
@@ -1462,6 +1468,7 @@ mod tests {
             None,
             None,
             Some("Europe/Prague"),
+            None,
             None,
             None,
             None,
@@ -1726,6 +1733,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(request.block.hdo_low_tariff, Some(true));
         assert_eq!(request.all_blocks[0].hdo_low_tariff, Some(true));
@@ -1763,6 +1771,7 @@ mod tests {
                 None,
                 Vec::new(),
                 Some("Europe/Prague"),
+                None,
                 None,
                 None,
                 None,
@@ -1928,6 +1937,7 @@ mod tests {
                 None,
                 None,
                 active_user_levers(res),
+                None,
                 None,
                 None,
             );

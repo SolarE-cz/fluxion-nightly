@@ -87,6 +87,7 @@ pub struct InverterData {
     pub battery_temperature_c: f32,
 
     // Grid
+    /// Net grid power (W): positive = import from the grid, negative = export
     pub grid_power_w: f32,
     pub grid_voltage_v: f32,
     pub grid_frequency_hz: f32,
@@ -259,8 +260,9 @@ pub struct CompactInverterData {
     pub battery_temperature: f32, // Nearest degree
 
     // Grid (rounded values)
+    /// Net grid power, nearest watt: positive = import, negative = export
     #[serde(rename = "grid_pwr")]
-    pub grid_power: f32, // Nearest watt
+    pub grid_power: f32,
 
     #[serde(rename = "grid_v")]
     pub grid_voltage: f32, // 1 decimal

@@ -429,6 +429,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 timezone: None,
                 user_levers: None,
                 cautious_pv: None,
+                grid_limit: None,
             };
 
             let evaluation = state.strategy.evaluate(&context);

@@ -1670,7 +1670,7 @@ enum BreakerSource {
 /// The main breaker limit (A) of one inverter: `control.main_breaker_a` when > 0, else the
 /// inverter's own `main_breaker_current_limit` when it reads. An inverter value once read stays
 /// in use while the entity does not read (the protection is not dropped mid-charge). Logged when
-/// the limit or its source changes (WARN for the inverter's setting, as the owner's knob).
+/// the limit or its source changes (INFO: the inverter's setting is the normal source).
 fn breaker_limit_a(
     configured_a: Option<u32>,
     inverter_a: Option<f32>,
@@ -1691,8 +1691,10 @@ fn breaker_limit_a(
                 "Direct VPP of {}: main breaker limit {} A from control.main_breaker_a",
                 id, a
             ),
-            BreakerSource::Inverter(a) => warn!(
-                "⚠️ Direct VPP of {}: main breaker limit {} A from the inverter's main_breaker_current_limit (control.main_breaker_a unset): charge pushes stay under it",
+            // The inverter's setting is made at commissioning: the normal source (owner
+            // 2026-12-23), so INFO
+            BreakerSource::Inverter(a) => info!(
+                "Direct VPP of {}: main breaker limit {} A from the inverter's main_breaker_current_limit: charge pushes stay under it",
                 id, a
             ),
         }

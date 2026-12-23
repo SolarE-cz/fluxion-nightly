@@ -143,6 +143,7 @@ fn test_v2_respects_deadline_constraint() {
             timezone: None,
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         };
 
         let eval = v2_strategy.evaluate(&context);

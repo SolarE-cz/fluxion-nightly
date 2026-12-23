@@ -129,6 +129,7 @@ impl<S: EconomicStrategy + 'static> Plugin for StrategyPlugin<S> {
                 .and_then(|tz| tz.parse::<chrono_tz::Tz>().ok()),
             user_levers: request.user_levers.as_ref(),
             cautious_pv: request.cautious_pv,
+            grid_limit: request.grid_limit,
         };
 
         let eval = self.strategy.evaluate(&context);
@@ -727,6 +728,67 @@ mod winter_reserve_registration_tests {
             Some(fluxion_types::CautiousPvSignal {
                 mae_pct: 39.0,
                 cautious: true,
+            })
+        );
+    }
+
+    /// Records the grid import limit of the context it is given
+    struct LimitRecorder(std::sync::Mutex<Option<Option<fluxion_types::GridImportLimit>>>);
+
+    impl EconomicStrategy for LimitRecorder {
+        fn name(&self) -> &str {
+            "LimitRecorder"
+        }
+
+        fn evaluate(&self, context: &EvaluationContext) -> crate::strategy::BlockEvaluation {
+            *self.0.lock().unwrap() = Some(context.grid_limit);
+            crate::strategy::BlockEvaluation::new(
+                context.price_block.block_start,
+                context.price_block.duration_minutes,
+                fluxion_types::inverter::InverterOperationMode::SelfUse,
+                "LimitRecorder".to_owned(),
+            )
+        }
+    }
+
+    /// The main breaker limit reaches the strategy; an older sender without it means no limit
+    #[test]
+    fn test_request_grid_limit_reaches_the_strategy_context() {
+        let block = serde_json::json!({
+            "block_start": "2026-12-23T22:00:00Z",
+            "duration_minutes": 15,
+            "price_czk_per_kwh": 1.0,
+            "effective_price_czk_per_kwh": 2.0,
+        });
+        let mut json = serde_json::json!({
+            "block": block,
+            "battery": {
+                "current_soc_percent": 17.0, "capacity_kwh": 96.0, "max_charge_rate_kw": 30.0,
+                "min_soc_percent": 10.0, "max_soc_percent": 100.0, "efficiency": 0.9,
+                "wear_cost_czk_per_kwh": 0.125,
+            },
+            "forecast": {"solar_kwh": 0.0, "consumption_kwh": 0.6, "grid_export_price_czk_per_kwh": 1.0},
+            "all_blocks": [block],
+            "historical": {"grid_import_today_kwh": null, "consumption_today_kwh": null},
+            "backup_discharge_min_soc": 10.0,
+        });
+        let seen = |json: &serde_json::Value| {
+            let request: EvaluationRequest = serde_json::from_value(json.clone()).unwrap();
+            let plugin = StrategyPlugin::new(
+                LimitRecorder(std::sync::Mutex::new(None)),
+                100,
+                ControlConfig::default(),
+            );
+            plugin.evaluate(&request).unwrap();
+            plugin.strategy.0.lock().unwrap().expect("evaluated")
+        };
+        assert_eq!(seen(&json), None);
+        json["grid_limit"] = serde_json::json!({"cap_kw": 33.0, "measured_net_load_kw": 22.5});
+        assert_eq!(
+            seen(&json),
+            Some(fluxion_types::GridImportLimit {
+                cap_kw: 33.0,
+                measured_net_load_kw: Some(22.5),
             })
         );
     }

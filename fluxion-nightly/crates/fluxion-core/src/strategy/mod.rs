@@ -292,6 +292,10 @@ pub struct EvaluationContext<'a> {
     /// Cautious-PV signal from the solar forecast error (None = fewer than 3 measured days or
     /// unknown; Winter Reserve then uses its fallback months)
     pub cautious_pv: Option<fluxion_types::CautiousPvSignal>,
+
+    /// Grid import limit of the main breaker and the measured load (None = no limit known: a
+    /// grid charge is planned at the full charge power)
+    pub grid_limit: Option<fluxion_types::GridImportLimit>,
 }
 
 /// Trait for economic battery operation strategies

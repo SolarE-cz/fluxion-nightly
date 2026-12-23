@@ -543,6 +543,7 @@ fn run_synthetic_closed_loop(
             ctl.min_mode_change_interval_secs,
         ),
         charge_cost_czk_per_kwh: None,
+        max_import_kw: None,
     };
 
     let cb_bat = CostBasisBattery {
@@ -643,6 +644,7 @@ fn run_synthetic_closed_loop(
                 mae_pct: 10.0,
                 cautious: false,
             }),
+            grid_limit: None,
         };
 
         let eval = STRAT.with(|cell| cell.borrow().as_ref().unwrap().evaluate(&ctx));

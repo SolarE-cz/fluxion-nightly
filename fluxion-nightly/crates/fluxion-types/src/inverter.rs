@@ -146,7 +146,9 @@ pub struct PowerGeneration {
 /// Component storing grid interaction data
 #[derive(Component, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GridPower {
-    pub export_power_w: i32,
+    /// Net grid power (W): positive = import from the grid, negative = export. From the import
+    /// and export sensors (SolaX `grid_power_w` is `grid_import`, never negative).
+    pub net_import_w: i32,
     pub grid_frequency_hz: f32,
     pub grid_voltage_v: f32,
 }

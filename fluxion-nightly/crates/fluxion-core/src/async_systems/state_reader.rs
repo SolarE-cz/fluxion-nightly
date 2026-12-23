@@ -234,7 +234,8 @@ pub fn decompose_inverter_state(
 
         // Update or insert GridPower
         let grid_power = GridPower {
-            export_power_w: state.grid_power_w as i32,
+            // Signed from the import and export sensors (SolaX `grid_power_w` is the import alone)
+            net_import_w: state.grid_net_import_w().round() as i32,
             grid_frequency_hz: state.inverter_frequency_hz.unwrap_or(0.0),
             grid_voltage_v: state.inverter_voltage_v.unwrap_or(0.0),
         };
@@ -420,5 +421,53 @@ mod charge_ceiling_tests {
         // The default ceiling: a full module with the others below it
         assert!(straddles_charge_ceiling(&state(70.0, Some(100.0)), 100.0));
         assert!(!straddles_charge_ceiling(&state(100.0, None), 100.0));
+    }
+}
+
+#[cfg(test)]
+mod grid_sign_tests {
+    use super::decompose_inverter_state;
+    use crate::components::{BatteryHistory, GridPower, PvHistory, RawInverterState};
+    use crate::traits::GenericInverterState;
+    use bevy_ecs::prelude::*;
+    use bevy_ecs::system::RunSystemOnce;
+
+    /// The grid power the web UI and the mobile app show: positive = import, negative = export,
+    /// from the import and export sensors. SolaX `grid_power_w` is `grid_import` (never
+    /// negative), so an export used to show as 0 and an import as "export_power_w".
+    fn grid_of(state: GenericInverterState) -> i32 {
+        let mut world = World::new();
+        world.insert_resource(BatteryHistory::default());
+        world.insert_resource(PvHistory::default());
+        let entity = world
+            .spawn(RawInverterState {
+                state,
+                last_updated: chrono::Utc::now(),
+            })
+            .id();
+        world
+            .run_system_once(decompose_inverter_state)
+            .expect("system runs");
+        world.get::<GridPower>(entity).expect("grid").net_import_w
+    }
+
+    #[test]
+    fn solax_import_and_export_get_their_sign() {
+        // Night charge: 20 kW import (grid_power_w is the import sensor itself)
+        let import = GenericInverterState {
+            grid_power_w: 20_000.0,
+            grid_import_w: Some(20_000.0),
+            grid_export_w: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(grid_of(import), 20_000);
+        // Sunny noon: 4 kW export, the import sensor reads 0
+        let export = GenericInverterState {
+            grid_power_w: 0.0,
+            grid_import_w: Some(0.0),
+            grid_export_w: Some(4_000.0),
+            ..Default::default()
+        };
+        assert_eq!(grid_of(export), -4_000);
     }
 }

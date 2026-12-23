@@ -183,3 +183,16 @@ pub struct CautiousPvSignal {
     /// `cautious_pv_off_pct`
     pub cautious: bool,
 }
+
+/// Grid import limit of the site's main breaker, for the planner. A grid charge gets at most what
+/// the breaker leaves above the rest of the site's load, so the planner plans each charge block
+/// with `cap_kw` − the expected load less PV, never below 0.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GridImportLimit {
+    /// Import cap (kW, three-phase total): 3 × breaker A × 220 V (owner rule, no margin)
+    pub cap_kw: f32,
+    /// Measured load of the site without the batteries (kW, import less PV, cars included), as
+    /// the breaker guard sees it: the worst phase × 3 less the battery charge. Negative when PV
+    /// exceeds the load. `None` when the meter does not read (or the read is old).
+    pub measured_net_load_kw: Option<f32>,
+}

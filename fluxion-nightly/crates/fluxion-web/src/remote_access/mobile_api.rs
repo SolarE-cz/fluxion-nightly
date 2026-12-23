@@ -260,6 +260,7 @@ async fn build_state_response(state: &MobileApiState) -> Result<MobileStateRespo
 
     let battery_soc = inv.map_or(0.0, |i| i.battery_soc);
     let solar_w = inv.map_or(0.0, |i| i.pv_power_w);
+    // Net grid power, positive = import, negative = export (the app's convention)
     let grid_w = inv.map_or(0.0, |i| i.grid_power_w);
     let load_w = inv.and_then(|i| i.house_load_w).unwrap_or(0.0);
     let battery_w = inv.map_or(0.0, |i| i.battery_power_w);

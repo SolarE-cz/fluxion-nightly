@@ -184,6 +184,7 @@ fn debug_v2_charge_scheduling() {
             timezone: None,
             user_levers: None,
             cautious_pv: None,
+            grid_limit: None,
         };
 
         let eval = v2_strategy.evaluate(&context);
