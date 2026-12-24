@@ -509,7 +509,9 @@ pub fn cost_basis_battery(
 
 /// One site sample from the polled inverters (`(is_slave, state)`): SOC is the mean over the
 /// inverters (as the scheduler uses it). Battery power is summed over every inverter and every
-/// read-only parallel unit (`extra_battery_power_w`). Grid import, export and the live export
+/// read-only parallel unit (`extra_battery_power_w`); a parallel master's battery power may be the
+/// whole system's (`battery_power_is_parallel_total`), so an inverter among another's
+/// `parallel_units` is not added again. Grid import, export and the live export
 /// limit come from the inverters that are not slaves (the site meter); the export limit is
 /// capped at `max_export_w`. `None` while any unit's SOC is an estimate
 /// (`battery_soc_uncertain`): an observation gap, so a degraded estimate at the floor never resets
@@ -525,8 +527,15 @@ pub fn site_sample(
     }
     let n = units.len().max(1) as f32;
     let soc_pct = units.iter().map(|(_, s)| s.battery_soc).sum::<f32>() / n;
+    // A unit another inverter already counts (its `parallel_units`) is not added again
+    let counted = |id: &str| {
+        units
+            .iter()
+            .any(|(_, s)| s.parallel_units.iter().any(|u| u == id))
+    };
     let battery_w: f32 = units
         .iter()
+        .filter(|(_, s)| !counted(&s.inverter_id))
         .map(|(_, s)| s.battery_power_w + s.extra_battery_power_w.unwrap_or(0.0))
         .sum();
     let meter: Vec<_> = units
@@ -1074,6 +1083,19 @@ mod tests {
         assert!(approx(both.battery_w, 2042.0));
         assert!(approx(both.import_w, 0.0));
         assert!(approx(both.soc_pct, 50.0));
+        // A pair master with the parallel total (mode 8, 2026-12-23): its unit, also read as an
+        // inverter with a frozen 191 W, is not added again
+        let pair = crate::traits::GenericInverterState {
+            battery_power_is_parallel_total: true,
+            parallel_units: vec!["solax_81".into()],
+            ..unit(40.0, 29_999.0, None, -32_750.0, 2_751.0)
+        };
+        let frozen = crate::traits::GenericInverterState {
+            inverter_id: "solax_81".into(),
+            ..unit(40.0, 191.0, None, 0.0, -14_116.0)
+        };
+        let s = site_sample(&[(false, &pair), (true, &frozen)], t0(), 10_000.0).unwrap();
+        assert!(approx(s.battery_w, 29_999.0));
     }
 
     /// Certain → estimate → certain: nothing is integrated across the estimate. The SOC rise is

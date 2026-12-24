@@ -56,7 +56,8 @@ pub struct GenericInverterState {
     /// Grid power (positive = export, negative = import)
     pub grid_power_w: f32,
 
-    /// Battery power (positive = charge, negative = discharge)
+    /// Battery power (positive = charge, negative = discharge): this unit's own, or the whole
+    /// parallel system's when `battery_power_is_parallel_total`
     pub battery_power_w: f32,
 
     /// PV generation power (total)
@@ -64,8 +65,23 @@ pub struct GenericInverterState {
 
     /// Battery power (W, positive = charge) of the read-only parallel units
     /// (`pv_extra_prefixes`) that report one, summed; `None` when none does. Each unit reports
-    /// only its own battery's share (brief H33).
+    /// only its own battery's share (brief H33). Always `None` when `battery_power_w` is the
+    /// parallel system's total (`battery_power_is_parallel_total`), which already has them.
     pub extra_battery_power_w: Option<f32>,
+
+    /// True when `battery_power_w` is the whole parallel system's battery power, not this unit's
+    /// own register: the parallel master's total (SolaX `pm_battery_power_charge`), else the
+    /// balance import − export + PV − the units' summed house loads.
+    /// Under direct VPP mode 8 each unit's own `battery_power_charge` stops updating (Jakub's
+    /// Ultra pair, 2026-12-23: 78 W and 191 W for over 10 min while the pair charged 30 kW); the
+    /// total does not.
+    pub battery_power_is_parallel_total: bool,
+
+    /// Entity prefixes of the read-only parallel units (`pv_extra_prefixes`,
+    /// `battery_extra_prefixes`) already counted in this state's house load (and in its battery
+    /// power when `battery_power_is_parallel_total`): another inverter read under one of these
+    /// ids must not be added again. Empty for a single unit.
+    pub parallel_units: Vec<String>,
 
     /// Is inverter reachable?
     pub online: bool,
@@ -539,6 +555,16 @@ pub trait VendorEntityMapper: Send + Sync {
 
     /// Get entity ID for house/load consumption
     fn get_house_load_entity(&self, _inverter_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Registry key and candidate entity IDs (in order) of a parallel master's battery power total
+    /// (W, positive = charge, every unit of the parallel system), e.g. SolaX
+    /// `pm_battery_power_charge`
+    fn get_parallel_battery_power_entity(
+        &self,
+        _inverter_id: &str,
+    ) -> Option<(&'static str, Vec<String>)> {
         None
     }
 

@@ -54,8 +54,8 @@ pub struct InverterConfig {
     pub control_entity_prefix: String,
     pub topology: InverterTopology,
     /// Read-only entity prefixes of parallel units (e.g. a SolaX parallel slave) whose PV power
-    /// and solar energy are added to this inverter's PV readings. Never written to, and not part
-    /// of battery, house-load or control reads.
+    /// and solar energy are added to this inverter's PV readings. Never written to; read only for
+    /// PV, battery power and the pair's house load, never for SOC or control.
     #[serde(default)]
     pub pv_extra_prefixes: Vec<String>,
 }

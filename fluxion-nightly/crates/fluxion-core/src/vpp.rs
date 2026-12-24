@@ -2491,9 +2491,21 @@ pub fn vpp_direct_system(
                     );
                 }
                 let wanted_w = -command.push_w();
+                // The measured charge of the batteries this command drives: a parallel pair's
+                // total (or this unit's own with its read-only units'). A pair unit's own register
+                // freezes under mode 8, so a pair without its total measures nothing
+                let battery_w = raw
+                    .filter(|r| now - r.last_updated <= Duration::seconds(MAX_READ_AGE_SECS))
+                    .filter(|r| {
+                        r.state.parallel_units.is_empty() || r.state.battery_power_is_parallel_total
+                    })
+                    .map(|r| {
+                        r.state.battery_power_w + r.state.extra_battery_power_w.unwrap_or(0.0)
+                    });
                 let allowed_w = link.breaker.step(
                     wanted_w,
                     headroom,
+                    battery_w,
                     read_at.unwrap_or(now),
                     now,
                     mode == InverterOperationMode::ForceCharge,
@@ -4267,6 +4279,56 @@ mod ecs_tests {
         // Import unknown: battery idle
         set_import(&mut site, None, at(270));
         assert_eq!(vpp_sent(&site.run().await), vec![charge(0)]);
+    }
+
+    /// Main breaker (50 A) with the pair's measured charge (Jakub's site, 2026-12-24 03:25): the
+    /// battery tapers below the allowance, then a load step. The cut starts from the measured
+    /// charge, not the allowance. A pair without its parallel total measures nothing (the units'
+    /// own registers freeze under mode 8): the cut starts from the allowance, as before
+    #[tokio::test]
+    async fn force_charge_cut_starts_from_the_measured_charge() {
+        fn set(site: &mut Site, import: f32, battery: f32, at: DateTime<Utc>) {
+            let mut q = site.world.query::<&mut RawInverterState>();
+            for mut raw in q.iter_mut(&mut site.world) {
+                raw.state.grid_import_w = Some(import);
+                raw.state.battery_power_w = battery;
+                raw.state.vpp_mode = Some(8);
+                raw.last_updated = at;
+            }
+            site.world.insert_resource(VppClock(at));
+        }
+        let charge = |push_w| VppCommand::PvAndBattery {
+            pv_limit_w: PV_UNCAPPED_W,
+            push_w,
+        };
+        for total in [true, false] {
+            let t0 = Utc::now();
+            let at = |secs| t0 + Duration::seconds(secs);
+            let mut site = new_site(M::ForceCharge, true, 2.0);
+            site.control().main_breaker_a = Some(50);
+            let mut q = site.world.query::<&mut RawInverterState>();
+            for mut raw in q.iter_mut(&mut site.world) {
+                raw.state.parallel_units = vec!["solax_81".into()];
+                raw.state.battery_power_is_parallel_total = total;
+            }
+            set(&mut site, 2000.0, 0.0, at(0));
+            assert_eq!(vpp_sent(&site.run().await), vec![charge(-3000)]);
+            set(&mut site, 5000.0, 3001.0, at(121));
+            assert_eq!(vpp_sent(&site.run().await), vec![charge(-6000)]);
+            set(&mut site, 8000.0, 6002.0, at(170));
+            assert_eq!(vpp_sent(&site.run().await), vec![charge(-8000)]);
+            // The battery tapers to 6.5 kW of the 8 kW allowed
+            set(&mut site, 8500.0, 6503.0, at(215));
+            let _ = site.run().await;
+            // A 30 kW load: 5 kW over
+            set(&mut site, 38_000.0, 6501.0, at(225));
+            let expected = if total { -1200 } else { -3000 };
+            assert_eq!(
+                vpp_sent(&site.run().await),
+                vec![charge(expected)],
+                "parallel total {total}"
+            );
+        }
     }
 
     /// The breaker limit off (default) or another plan mode: commands as before

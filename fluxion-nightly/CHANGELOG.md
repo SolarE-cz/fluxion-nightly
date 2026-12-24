@@ -10,6 +10,35 @@ track what changes have been documented. Last edit: commit `b091720` (2026-12-17
 
 ## [Unreleased]
 
+## [0.2.89] - 2026-12-24
+
+### Fixed
+
+- The main breaker guard (direct VPP Force Charge) cut too little when the battery took less than it
+  allowed. On Jakub's pair (2026-12-24 03:25, 0.2.88) the guard allowed 29.3 kW, the BMS tapered the
+  charge to 27.2 kW, and a 4.7 kW house load took the import to 35 kW; each cut was taken from the
+  allowance (29.3 − 2.0 = 27.2 kW, what the battery already drew), so the import stayed over 33 kW for
+  75 s and the site's own automation disabled FluxION. A force charge now cuts from the lower of the
+  allowance and the batteries' measured charge (a pair's parallel total), 300 W under the limit; when a
+  new read shows the cut in the battery and the import is still over, it cuts again at once instead of
+  after 30 s; and while the battery takes over 1.5 kW less than allowed, the allowance follows it down
+  (to 1 kW above it) and is not raised. A battery reading that has not moved for 60 s (a unit's own
+  register under mode 8) is not used: the guard then works as before. The limit (3 × A × 220 V), the
+  ramp and the stop without a grid read are unchanged.
+- Parallel pairs on direct VPP mode 8: the planner measured the house load 14 kW too high while the
+  pair charged from the grid (Jakub's Ultra pair, nightly 0.2.88: 16.7 kW instead of 2.7 kW, a
+  load replan and less charge planned than the breaker allows). Under mode 8 each unit's own
+  `battery_power_charge` stops updating (78 W and 191 W for over 10 minutes while the pair charged
+  30 kW), and the #754 correction of the pair's house load used the slave's. The adapter now reads
+  the parallel master's battery total (`pm_battery_power_charge`, solax_modbus option "read parallel
+  mode") when the inverter has parallel units: it is the inverter's battery power, and the house
+  load is the balance import − export + PV − that total. Without the total the house load is the sum
+  of the units' own `house_load` (a unit without a meter reads its AC output, negative while it
+  charges) and the battery power the balance import − export + PV − that house load; only then the
+  old correction. The planner's measured load and the cost of charge no
+  longer add a unit's own battery power when its master already counts it; the master's "not
+  charging" test for a unit's standby and the frozen battery-module check use the total too.
+
 ## [0.2.88] - 2026-12-23
 
 ### Added

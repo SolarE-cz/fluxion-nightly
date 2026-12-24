@@ -14,6 +14,10 @@ use crate::control_prefix::ControlPrefixes;
 use crate::solax::modes::{SolaxChargerUseMode, SolaxManualMode};
 use fluxion_core::{EntityChange, InverterOperationMode, ModeChangeRequest, VendorEntityMapper};
 
+/// solax_modbus key of the parallel master's battery power total (input 0x1FA, S32, positive =
+/// charge): every unit's battery, polled with the master's other parallel-mode registers
+const PARALLEL_BATTERY_POWER_KEY: &str = "pm_battery_power_charge";
+
 /// Solax-specific entity mapper for Home Assistant integration
 /// Maps generic FluxION modes to Solax HA entity names and values
 #[derive(Debug, Clone, Default)]
@@ -300,6 +304,23 @@ impl VendorEntityMapper for SolaxEntityMapper {
 
     fn get_house_load_entity(&self, inverter_id: &str) -> Option<String> {
         Some(format!("sensor.{}_house_load", inverter_id))
+    }
+
+    fn get_parallel_battery_power_entity(
+        &self,
+        inverter_id: &str,
+    ) -> Option<(&'static str, Vec<String>)> {
+        // Read only with solax_modbus's "read parallel mode" option (`read_pm`); on the master.
+        // The entity sits on the "Parallel" sub-device, so HA names it after that device
+        // (`sensor.solax_parallel_battery_power_charge` in the VM, solax_modbus 2026.11.01);
+        // the key-based id is the other candidate
+        Some((
+            PARALLEL_BATTERY_POWER_KEY,
+            vec![
+                format!("sensor.{inverter_id}_parallel_battery_power_charge"),
+                format!("sensor.{inverter_id}_{PARALLEL_BATTERY_POWER_KEY}"),
+            ],
+        ))
     }
 
     // ============= Temperatures (Optional) =============
@@ -619,6 +640,13 @@ impl VendorEntityMapper for SolaxUltraEntityMapper {
 
     fn get_house_load_entity(&self, inverter_id: &str) -> Option<String> {
         SolaxEntityMapper::new().get_house_load_entity(inverter_id)
+    }
+
+    fn get_parallel_battery_power_entity(
+        &self,
+        inverter_id: &str,
+    ) -> Option<(&'static str, Vec<String>)> {
+        SolaxEntityMapper::new().get_parallel_battery_power_entity(inverter_id)
     }
 
     fn get_grid_import_power_entity(&self, inverter_id: &str) -> Option<String> {

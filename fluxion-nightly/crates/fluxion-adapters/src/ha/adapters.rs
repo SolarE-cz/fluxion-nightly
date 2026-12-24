@@ -62,6 +62,11 @@ pub struct HomeAssistantInverterAdapter {
     heartbeat_discovery_warned: Mutex<std::collections::HashSet<String>>,
     /// Parallel units whose SOC is taken in standby (INFO once per standby period)
     standby_units: Mutex<std::collections::HashSet<String>>,
+    /// The last parallel system battery total read (`pm_battery_power_charge`), per unit prefix
+    /// of the system (master and units), for the module SOC motion check
+    parallel_battery: Mutex<HashMap<String, (Instant, f32)>>,
+    /// Per master: whether its parallel battery total read last time (logged on change)
+    parallel_total_reads: Mutex<HashMap<String, bool>>,
     /// Prefixes whose SOC entity is unreadable and whose lowest module SOC is used (WARN once each)
     soc_fallback_warned: Mutex<std::collections::HashSet<String>>,
     /// Per prefix on the module fallback: whether its last module SOC was an estimate
@@ -176,6 +181,13 @@ const SOC_MODULE_INVENTORY_EVERY: std::time::Duration =
 /// Longest gap between two module reads that counts towards `SOC_MODULE_FROZEN_WH`: the battery
 /// power is a sample, so a longer gap adds at most this much time
 const SOC_MODULE_MOTION_MAX_GAP: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A parallel system battery total older than this is not used by the module SOC motion check
+const PARALLEL_BATTERY_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A parallel unit whose own grid import or export reads above this (W) sees a meter of its own:
+/// its `house_load` is then not its AC output, and the units' house loads are not summed
+const UNIT_METER_MAX_W: f32 = 100.0;
 
 /// A battery module HA answered 404 for is asked again after this long, so one that appears later
 /// counts (#740 review)
@@ -334,6 +346,24 @@ impl VppWriteError {
     }
 }
 
+/// What the read-only parallel units of an inverter put out, read with its state
+#[derive(Debug, Default, Clone, PartialEq)]
+struct UnitsPower {
+    /// Prefixes of the units (`pv_extra_prefixes`, then `battery_extra_prefixes`)
+    prefixes: Vec<String>,
+    /// PV of all units (W)
+    pv_w: f32,
+    /// PV of the units only in `battery_extra_prefixes` (W): not yet in the inverter's PV
+    uncounted_pv_w: f32,
+    /// Battery power of all units from their own registers (W, positive = charge); an unreadable
+    /// one counts 0. Frozen under direct VPP mode 8 (see `battery_power_is_parallel_total`)
+    battery_w: f32,
+    /// Sum of the units' own `house_load` (W): each unit's inverter power less its meter, which a
+    /// unit without a meter reads as 0, so its AC output with the sign reversed (Jakub's slave:
+    /// −14 116 W while it charged 13.8 kW). `None` unless every unit's reads and none sees a meter
+    house_w: Option<f32>,
+}
+
 /// PV values read from a parallel unit's entities
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct PvExtras {
@@ -369,6 +399,8 @@ impl HomeAssistantInverterAdapter {
             heartbeats: Mutex::new(HashMap::new()),
             heartbeat_discovery_warned: Mutex::new(std::collections::HashSet::new()),
             standby_units: Mutex::new(std::collections::HashSet::new()),
+            parallel_battery: Mutex::new(HashMap::new()),
+            parallel_total_reads: Mutex::new(HashMap::new()),
             vpp_direct: false,
             read_grid_phases: false,
             vpp_written: Mutex::new(HashMap::new()),
@@ -828,11 +860,24 @@ impl HomeAssistantInverterAdapter {
     /// The largest such net since the last change is returned: a reversal of the power does not
     /// make frozen values trusted again; only a changed module value does (#740 review 5).
     async fn module_motion_wh(&self, prefix: &str, modules: &[Option<f32>]) -> f32 {
-        let power_w = self
+        let own_w = self
             .read_sensor_float(&self.mapper.get_battery_power_entity(prefix))
             .await
             .ok()
             .filter(|w| w.is_finite());
+        // A unit's own battery power stops updating under direct VPP mode 8: the parallel
+        // system's total (a recent read) counts when it is larger. More motion only makes the
+        // module values an estimate sooner (no forced discharge on them)
+        let total_w = self
+            .parallel_battery
+            .lock()
+            .get(prefix)
+            .filter(|(at, _)| at.elapsed() <= PARALLEL_BATTERY_MAX_AGE)
+            .map(|(_, w)| *w);
+        let power_w = match (own_w, total_w) {
+            (Some(own), Some(total)) if total.abs() > own.abs() => Some(total),
+            (own, total) => own.or(total),
+        };
         let now = std::time::Instant::now();
         let mut motions = self.module_motion.lock();
         let motion = motions
@@ -1134,42 +1179,147 @@ impl HomeAssistantInverterAdapter {
         extras
     }
 
-    /// What the read-only parallel units put out on the AC side (W): their PV less their battery
-    /// charge, summed; `None` without parallel units. solax_modbus's `house_load` is the
-    /// master's own inverter power less the meter (`inverter_power - measured_power`), so on a
-    /// parallel system it leaves this out: a slave charging 15 kW from the grid made the house
-    /// load 15 kW too high. Units of `pv_extra_prefixes` come from `extras`; units only in
-    /// `battery_extra_prefixes` are read here (PV and battery power, read-only). An unreadable
-    /// value counts as 0.
-    async fn parallel_units_output_w(&self, inverter_id: &str, extras: &PvExtras) -> Option<f32> {
-        let pv_units = self.pv_extra_prefixes.get(inverter_id);
-        let battery_only: Vec<&String> = self
-            .battery_soc_weights
+    /// Prefixes of the read-only parallel units of `inverter_id`: `pv_extra_prefixes`, then the
+    /// `battery_extra_prefixes` not among them
+    fn parallel_prefixes(&self, inverter_id: &str) -> Vec<String> {
+        let mut prefixes: Vec<String> = self
+            .pv_extra_prefixes
             .get(inverter_id)
-            .map(|w| {
-                w.extras
-                    .iter()
-                    .map(|(prefix, _)| prefix)
-                    .filter(|p| pv_units.is_none_or(|units| !units.contains(p)))
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default();
-        if pv_units.is_none_or(Vec::is_empty) && battery_only.is_empty() {
+        if let Some(weights) = self.battery_soc_weights.get(inverter_id) {
+            for (prefix, _) in &weights.extras {
+                if !prefixes.contains(prefix) {
+                    prefixes.push(prefix.clone());
+                }
+            }
+        }
+        prefixes
+    }
+
+    /// What the read-only parallel units put out (see [`UnitsPower`]); `None` without parallel
+    /// units. Units of `pv_extra_prefixes` take their PV and battery power from `extras`; units
+    /// only in `battery_extra_prefixes` are read here (read-only). An unreadable PV or battery
+    /// power counts as 0.
+    async fn parallel_units_power(
+        &self,
+        inverter_id: &str,
+        extras: &PvExtras,
+    ) -> Option<UnitsPower> {
+        let prefixes = self.parallel_prefixes(inverter_id);
+        if prefixes.is_empty() {
             return None;
         }
-        let mut output_w = extras.power_w - extras.battery_power_w.unwrap_or(0.0);
-        for prefix in battery_only {
-            let pv = self
-                .read_sensor_float(&self.mapper.get_pv_power_entity(prefix))
-                .await
-                .unwrap_or(0.0);
-            let battery = self
-                .read_sensor_float(&self.mapper.get_battery_power_entity(prefix))
-                .await
-                .unwrap_or(0.0);
-            output_w += pv - battery;
+        let pv_units = self.pv_extra_prefixes.get(inverter_id);
+        let mut units = UnitsPower {
+            pv_w: extras.power_w,
+            battery_w: extras.battery_power_w.unwrap_or(0.0),
+            house_w: Some(0.0),
+            ..Default::default()
+        };
+        for prefix in &prefixes {
+            if pv_units.is_none_or(|p| !p.contains(prefix)) {
+                let pv = self
+                    .read_sensor_float(&self.mapper.get_pv_power_entity(prefix))
+                    .await
+                    .unwrap_or(0.0);
+                let battery = self
+                    .read_sensor_float(&self.mapper.get_battery_power_entity(prefix))
+                    .await
+                    .unwrap_or(0.0);
+                units.pv_w += pv;
+                units.uncounted_pv_w += pv;
+                units.battery_w += battery;
+            }
+            if units.house_w.is_some() {
+                units.house_w = match self.unit_house_load(prefix).await {
+                    Some(w) => units.house_w.map(|sum| sum + w),
+                    None => None,
+                };
+            }
         }
-        Some(output_w)
+        units.prefixes = prefixes;
+        Some(units)
+    }
+
+    /// A parallel unit's own `house_load` (W) when it reads and the unit sees no meter (its grid
+    /// import and export both read within `UNIT_METER_MAX_W` of 0)
+    async fn unit_house_load(&self, prefix: &str) -> Option<f32> {
+        for entity in [
+            self.mapper.get_grid_import_power_entity(prefix),
+            self.mapper.get_grid_export_power_entity(prefix),
+        ] {
+            let w = self.read_sensor_float(&entity?).await.ok()?;
+            if !w.is_finite() || w.abs() > UNIT_METER_MAX_W {
+                return None;
+            }
+        }
+        let entity = self.mapper.get_house_load_entity(prefix)?;
+        self.read_sensor_float(&entity)
+            .await
+            .ok()
+            .filter(|w| w.is_finite())
+    }
+
+    /// The parallel system's battery power total (W, positive = charge) from the master
+    /// `inverter_id` (SolaX `pm_battery_power_charge`, with solax_modbus's `read_pm` option), when
+    /// it has parallel units (`units`) and the total reads; logged when that changes. The
+    /// registry's id of the key is tried first, then the mapper's candidate ids. Kept per unit prefix for the
+    /// module SOC motion check.
+    async fn read_parallel_battery_power(
+        &self,
+        inverter_id: &str,
+        units: &[String],
+    ) -> Option<f32> {
+        if units.is_empty() {
+            return None;
+        }
+        let (key, fallbacks) = self.mapper.get_parallel_battery_power_entity(inverter_id)?;
+        let registry = self
+            .vpp_entities
+            .registry_entity(&self.client, inverter_id, key, "sensor")
+            .await;
+        let mut total = None;
+        let mut entity = String::new();
+        for candidate in registry.into_iter().chain(fallbacks) {
+            let w = self
+                .read_sensor_float(&candidate)
+                .await
+                .ok()
+                .filter(|w| w.is_finite());
+            if entity.is_empty() || w.is_some() {
+                entity = candidate;
+            }
+            if w.is_some() {
+                total = w;
+                break;
+            }
+        }
+        let reads = total.is_some();
+        if self
+            .parallel_total_reads
+            .lock()
+            .insert(inverter_id.to_owned(), reads)
+            != Some(reads)
+        {
+            if reads {
+                info!(
+                    "[ADAPTER] {inverter_id}: parallel system battery power from {entity} (every unit; the units' own battery power stops updating under direct VPP mode 8)"
+                );
+            } else {
+                info!(
+                    "[ADAPTER] {inverter_id}: {entity} does not read (solax_modbus option \"read parallel mode\" off?): the pair's house load is the sum of the units' house loads, the battery power the units' own registers"
+                );
+            }
+        }
+        if let Some(w) = total {
+            let now = Instant::now();
+            let mut kept = self.parallel_battery.lock();
+            for prefix in std::iter::once(inverter_id).chain(units.iter().map(String::as_str)) {
+                kept.insert(prefix.to_owned(), (now, w));
+            }
+        }
+        total
     }
 
     /// Use the given pre-actuation guard settings (e.g. `control.auto_unlock_inverter`)
@@ -1360,6 +1510,59 @@ impl HomeAssistantInverterAdapter {
     }
 }
 
+/// The state of an inverter with read-only parallel units (`units`) with the pair's house load and,
+/// where it can be measured live, the pair's battery power. `state` has the master's own
+/// `house_load` sensor in `house_load_w`. solax_modbus's `house_load` is the master's inverter
+/// power less the meter, so on a parallel system it counts the other units' battery charge as
+/// load (Jakub's Ultra pair, 2026-12-23: 16 831 W with 2.7 kW real, the slave charging 13.8 kW),
+/// and under direct VPP mode 8 each unit's own battery power is frozen. In this order:
+///  1. the parallel system's battery total reads (`battery_power_is_parallel_total`): the house
+///     load is the balance import − export + PV (every unit) − the total;
+///  2. every unit's own house load reads: the house load is the master's plus theirs (a unit
+///     without a meter reads its AC output with the sign reversed), and the pair's battery power
+///     the balance import − export + PV (every unit) − that house load (live, where each unit's
+///     own register is frozen under mode 8; it also counts the inverter losses);
+///  3. the house load is the master's plus each unit's PV less its own battery power (frozen
+///     under mode 8); the battery power stays the master's own.
+///
+/// The house load is never negative; the state is unchanged without parallel units.
+fn with_pair_power(
+    state: GenericInverterState,
+    units: Option<&UnitsPower>,
+) -> GenericInverterState {
+    let Some(units) = units else {
+        return state;
+    };
+    let net_w = state.grid_import_or_net_w() - state.grid_export_or_net_w()
+        + state.pv_power_w
+        + units.uncounted_pv_w;
+    if state.battery_power_is_parallel_total {
+        return GenericInverterState {
+            house_load_w: Some((net_w - state.battery_power_w).max(0.0)),
+            ..state
+        };
+    }
+    let Some(own) = state.house_load_w else {
+        return state;
+    };
+    match units.house_w {
+        Some(units_w) => {
+            let house_w = (own + units_w).max(0.0);
+            GenericInverterState {
+                house_load_w: Some(house_w),
+                battery_power_w: net_w - house_w,
+                battery_power_is_parallel_total: true,
+                extra_battery_power_w: None,
+                ..state
+            }
+        }
+        None => GenericInverterState {
+            house_load_w: Some((own + units.pv_w - units.battery_w).max(0.0)),
+            ..state
+        },
+    }
+}
+
 /// The `max` attribute of a number entity (the largest value the inverter accepts), if present.
 pub fn number_max_attribute(attributes: &serde_json::Value) -> Option<u32> {
     attributes
@@ -1383,6 +1586,8 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
         // within STATE_STALE_SECS), or HA may be serving the values of a stalled integration.
         let now = Utc::now();
         let data_at = self.ensure_live(inverter_id, now).await?;
+        let units = self.parallel_prefixes(inverter_id);
+        let parallel_battery_w = self.read_parallel_battery_power(inverter_id, &units).await;
         let own = self.read_soc(inverter_id).await?;
         let own_soc = own.soc;
         let grid_power = self
@@ -1399,7 +1604,9 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
 
         // Capacity-weighted with read-only parallel units' batteries (battery_extra_prefixes). A
         // unit's standby is believed only while this master shows no sun and no charge (R6-1).
-        let master_quiet = pv_power <= STANDBY_MASTER_PV_MAX_W && battery_power <= STANDBY_POWER_W;
+        // The parallel total when it reads: the master's own register is frozen under mode 8
+        let master_quiet = pv_power <= STANDBY_MASTER_PV_MAX_W
+            && parallel_battery_w.unwrap_or(battery_power) <= STANDBY_POWER_W;
         let (battery_reading, battery_units, units_not_read) = self
             .read_battery_soc(inverter_id, own, master_quiet)
             .await?;
@@ -1505,10 +1712,7 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
         // the inverter itself reported.
         let extras = self.read_pv_extras(inverter_id).await;
         let pv_power = pv_power + extras.power_w;
-        let house_load_w = match self.parallel_units_output_w(inverter_id, &extras).await {
-            Some(units_w) => house_load_w.map(|w| (w + units_w).max(0.0)),
-            None => house_load_w,
-        };
+        let units_power = self.parallel_units_power(inverter_id, &extras).await;
         let today_solar_energy_kwh = today_solar_energy_kwh.map(|kwh| kwh + extras.today_kwh);
         let total_solar_energy_kwh = total_solar_energy_kwh.map(|kwh| kwh + extras.total_kwh);
 
@@ -1574,7 +1778,9 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
             work_mode,
             vpp_mode,
             grid_power_w: grid_power,
-            battery_power_w: battery_power,
+            battery_power_w: parallel_battery_w.unwrap_or(battery_power),
+            battery_power_is_parallel_total: parallel_battery_w.is_some(),
+            parallel_units: units,
             pv_power_w: pv_power,
             online: true,
             export_limit_w,
@@ -1605,10 +1811,23 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
             // Solar energy
             today_solar_energy_kwh,
             total_solar_energy_kwh,
-            extra_battery_power_w: extras.battery_power_w,
+            extra_battery_power_w: extras
+                .battery_power_w
+                .filter(|_| parallel_battery_w.is_none()),
             // All other optional fields default to None
             ..Default::default()
         };
+        let state = with_pair_power(state, units_power.as_ref());
+        // A pair battery by the balance counts for the next module SOC motion check too
+        if state.battery_power_is_parallel_total && parallel_battery_w.is_none() {
+            let now = Instant::now();
+            let mut kept = self.parallel_battery.lock();
+            for prefix in
+                std::iter::once(inverter_id).chain(state.parallel_units.iter().map(String::as_str))
+            {
+                kept.insert(prefix.to_owned(), (now, state.battery_power_w));
+            }
+        }
 
         // With battery weights, show the combined SOC and each battery's SOC behind it
         let soc_detail = if self.battery_soc_weights.contains_key(inverter_id) {
@@ -1621,12 +1840,17 @@ impl InverterDataSource for HomeAssistantInverterAdapter {
             String::new()
         };
         info!(
-            "✅ [ADAPTER] Inverter state: SOC={:.1}%{}, Mode={:?}, Grid={:+.0}W (+ import), Batt={:.0}W, PV={:.0}W, IM={:.2}kW",
+            "✅ [ADAPTER] Inverter state: SOC={:.1}%{}, Mode={:?}, Grid={:+.0}W (+ import), Batt={:.0}W{}, PV={:.0}W, IM={:.2}kW",
             state.battery_soc,
             soc_detail,
             state.work_mode,
             state.grid_net_import_w(),
             state.battery_power_w,
+            if state.battery_power_is_parallel_total {
+                " (parallel total)"
+            } else {
+                ""
+            },
             state.pv_power_w,
             state.grid_import_today_kwh.unwrap_or_default()
         );
@@ -2852,10 +3076,10 @@ mod tests {
         mock_state(&mut server, "sensor.solax_81_pv_power_total", "5500").await;
         mock_state(&mut server, "sensor.solax_81_today_s_solar_energy", "143.2").await;
         mock_state(&mut server, "sensor.solax_81_total_solar_energy", "3000").await;
-        // House load, grid and SOC of the parallel unit are never read (its battery power is,
-        // read-only, brief H33)
+        // SOC and controls of the parallel unit are never read (its battery power, house load and
+        // grid power are, read-only: brief H33, the pair's house load)
         let untouched = server
-            .mock("GET", Matcher::Regex(r"^/api/states/(sensor|select|number)\.solax_81_(battery_capacity|house|grid|charger|export|lock|manual)".to_owned()))
+            .mock("GET", Matcher::Regex(r"^/api/states/(sensor|select|number)\.solax_81_(battery_capacity|charger|export|lock|manual)".to_owned()))
             .expect(0)
             .create_async()
             .await;
@@ -2894,9 +3118,9 @@ mod tests {
             mock_state(&mut server, entity, state).await;
         }
         no_heartbeats(&mut server).await;
-        // The extra unit's house load, grid, SOC and controls are never read
+        // The extra unit's SOC and controls are never read (house load and grid are, read-only)
         let untouched = server
-            .mock("GET", Matcher::Regex(r"^/api/states/(sensor|select|number)\.solax_extra_(battery_capacity|house|grid|charger|export|lock|manual)".to_owned()))
+            .mock("GET", Matcher::Regex(r"^/api/states/(sensor|select|number)\.solax_extra_(battery_capacity|charger|export|lock|manual)".to_owned()))
             .expect(0)
             .create_async()
             .await;
@@ -3136,6 +3360,124 @@ mod tests {
         assert_eq!(state.house_load_w, Some(30_000.0));
         // Its battery is not counted as the pair's extra battery power (PV extras only)
         assert_eq!(state.extra_battery_power_w, None);
+    }
+
+    /// Jakub's Ultra pair on direct VPP mode 8 (2026-12-23, nightly 0.2.88) during a grid charge
+    /// with no car: 32 750 W import, no PV; the units' own battery power is frozen (master 78 W,
+    /// slave 191 W) while the pair charges 29 999 W (`pm_battery_power_charge`); the master's
+    /// house load counts the slave's charge (16 831 W), the slave's is −14 116 W. `pm`: the
+    /// parallel total's state, `slave_import`: the slave's own grid import
+    async fn mode8_pair_states(
+        server: &mut mockito::ServerGuard,
+        pm: Option<&'static str>,
+        slave_import: &'static str,
+    ) {
+        mock_entity(server, "sensor.solax_80_battery_capacity", "40", 600).await;
+        mock_entity(server, "sensor.solax_81_battery_capacity", "40", 0).await;
+        let mut states = vec![
+            ("sensor.solax_80_grid_import", "32750"),
+            ("sensor.solax_80_grid_export", "0"),
+            ("sensor.solax_80_battery_power_charge", "78"),
+            ("sensor.solax_80_pv_power_total", "0"),
+            ("sensor.solax_80_house_load", "16831"),
+            ("select.solax_80_charger_use_mode", "Self Use Mode"),
+            ("sensor.solax_81_pv_power_total", "0"),
+            ("sensor.solax_81_battery_power_charge", "191"),
+            ("sensor.solax_81_house_load", "-14116"),
+            ("sensor.solax_81_grid_import", slave_import),
+            ("sensor.solax_81_grid_export", "0"),
+        ];
+        if let Some(pm) = pm {
+            states.push(("sensor.solax_80_parallel_battery_power_charge", pm));
+        }
+        for (entity, state) in states {
+            mock_state(server, entity, state).await;
+        }
+        heartbeats(
+            server,
+            &[
+                ("sensor.solax_80_grid_voltage_l1", 5),
+                ("sensor.solax_81_grid_voltage_l1", 5),
+            ],
+        )
+        .await;
+    }
+
+    /// The parallel total reads: it is the pair's battery power, and the house load is the
+    /// balance 32 750 − 29 999 = 2 751 W (not 16 640 W from the frozen slave register)
+    #[tokio::test]
+    async fn mode8_pair_uses_the_parallel_battery_total() {
+        let mut server = Server::new_async().await;
+        mode8_pair_states(&mut server, Some("29999"), "0").await;
+        let state = battery_weights_adapter(server.url())
+            .read_state("solax_80")
+            .await
+            .unwrap();
+        assert!(state.battery_power_is_parallel_total);
+        assert_eq!(state.battery_power_w, 29_999.0);
+        assert_eq!(state.extra_battery_power_w, None);
+        assert_eq!(state.house_load_w, Some(2_751.0));
+        assert_eq!(state.parallel_units, vec!["solax_81".to_owned()]);
+    }
+
+    /// The key-based id is the second candidate when the device-named one is not there
+    #[tokio::test]
+    async fn the_parallel_total_reads_under_its_key_based_id() {
+        let mut server = Server::new_async().await;
+        mode8_pair_states(&mut server, None, "0").await;
+        mock_state(
+            &mut server,
+            "sensor.solax_80_pm_battery_power_charge",
+            "29999",
+        )
+        .await;
+        let state = battery_weights_adapter(server.url())
+            .read_state("solax_80")
+            .await
+            .unwrap();
+        assert!(state.battery_power_is_parallel_total);
+        assert_eq!(state.battery_power_w, 29_999.0);
+        assert_eq!(state.house_load_w, Some(2_751.0));
+    }
+
+    /// No parallel total (solax_modbus without `read_pm`): the house load is the sum of the
+    /// units' house loads, 16 831 − 14 116 = 2 715 W, and the pair's battery the balance
+    #[tokio::test]
+    async fn mode8_pair_without_the_total_sums_the_house_loads() {
+        let mut server = Server::new_async().await;
+        mode8_pair_states(&mut server, None, "0").await;
+        let state = battery_weights_adapter(server.url())
+            .read_state("solax_80")
+            .await
+            .unwrap();
+        // The pair's battery by the balance: 32 750 − 2 715 W, not the frozen 78 W
+        assert!(state.battery_power_is_parallel_total);
+        assert_eq!(state.battery_power_w, 30_035.0);
+        assert_eq!(state.house_load_w, Some(2_715.0));
+        // A total that is not a number does not count either
+        let mut server = Server::new_async().await;
+        mode8_pair_states(&mut server, Some("unavailable"), "0").await;
+        let state = battery_weights_adapter(server.url())
+            .read_state("solax_80")
+            .await
+            .unwrap();
+        assert_eq!(state.house_load_w, Some(2_715.0));
+        assert_eq!(state.battery_power_w, 30_035.0);
+    }
+
+    /// A unit that sees a meter of its own: its house load is not its AC output, so the old
+    /// correction (PV less its own battery power) stays
+    #[tokio::test]
+    async fn a_unit_with_its_own_meter_is_not_summed() {
+        let mut server = Server::new_async().await;
+        mode8_pair_states(&mut server, None, "32750").await;
+        let state = battery_weights_adapter(server.url())
+            .read_state("solax_80")
+            .await
+            .unwrap();
+        assert_eq!(state.house_load_w, Some(16_831.0 - 191.0));
+        assert!(!state.battery_power_is_parallel_total);
+        assert_eq!(state.battery_power_w, 78.0);
     }
 
     #[tokio::test]
@@ -3657,6 +3999,27 @@ mod tests {
         assert_eq!(reading.soc, 0.0);
         assert_eq!(reading.high, 85.0);
         assert!(reading.uncertain);
+    }
+
+    /// Under direct VPP mode 8 the unit's own battery power is frozen (78 W, under the motion
+    /// minimum): a recent parallel battery total (10 kW) moves the frozen-module check instead
+    #[tokio::test]
+    async fn module_motion_counts_the_parallel_total_over_a_frozen_register() {
+        let mut server = Server::new_async().await;
+        mock_state(&mut server, "sensor.solax_80_battery_power_charge", "78").await;
+        let adapter = ultra_adapter(server.url());
+        let modules = [Some(60.0), Some(60.0)];
+        adapter.module_motion_wh("solax_80", &modules).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(adapter.module_motion_wh("solax_80", &modules).await, 0.0);
+        adapter
+            .parallel_battery
+            .lock()
+            .insert("solax_80".to_owned(), (Instant::now(), 10_000.0));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // 10 kW for 0.5 s is 1.4 Wh
+        let moved = adapter.module_motion_wh("solax_80", &modules).await;
+        assert!(moved > 1.0, "{moved}");
     }
 
     /// #740 review: module values that do not change while the unit's battery moves

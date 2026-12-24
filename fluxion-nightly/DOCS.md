@@ -442,15 +442,25 @@ under the breaker itself, from the grid meter.
 - Over the limit the charge is cut at once by the whole excess, down to 0, and the cut is written
   at once (not held by the 20 s gap between VPP writes). If the meter still reads over 30 s later,
   it is cut again.
+- A Force Charge also reads what the batteries really charge: a parallel pair's total
+  (`sensor.<prefix>_pm_battery_power_charge`, solax_modbus "read parallel mode"), else the
+  inverter's own battery power. The battery can take less than allowed (a BMS taper near full, a
+  slave that lags), so a cut starts from the lower of the allowance and that charge, and aims
+  300 W under the limit. Once a new meter read shows the cut in the battery and the import is
+  still over, the next cut follows at once instead of after 30 s. While the battery takes over
+  1.5 kW less than allowed, the allowance follows it down (to 1 kW above it) and is not raised.
+  A battery reading that has not moved for 60 s (a pair unit's own register freezes under mode 8)
+  is not used, and the guard then works on the meter alone, as above.
 - When the import does not read, or the last good state read is older than 30 s (six failed reads
   in a row), no charge is pushed (WARN); when it reads again, a Force Charge starts low again.
 
 **Reaction time.** FluxION reads Home Assistant every 5 s, but Home Assistant has only what
 solax_modbus last polled: the meter powers are in its fast scan group, `scan_interval_fast`
 (15 s unless changed). From a car starting to the cut, the worst case is one poll (15 s) + one read
-(5 s) + the write and the inverter's ramp (about 5 s): about 25 s; on average about half. If a
-parallel slave follows a lower push as late as it joins a charge, the master's half comes down at
-once and the second cut follows 30 s later: about 60 s in the worst case. A 3×50 A breaker carried
+(5 s) + the write and the inverter's ramp (about 5 s): about 25 s; on average about half. With
+the measured charge one cut normally clears the excess, so the meter reads over the limit once
+(at most twice when the load is still rising). Without it (or if a parallel slave follows a lower
+push as late as it joins a charge), the second cut follows 30 s later: about 60 s in the worst case. A 3×50 A breaker carried
 1.75 times its rating for 7 minutes before it tripped on 2026-12-22. To react faster, lower
 `scan_interval_fast` of the SolaX entry (Settings → Devices & services → SolaX Inverter Modbus →
 Configure), e.g. to 5 s, if the inverter link copes; FluxION cannot read the meter faster than the
