@@ -412,6 +412,13 @@ pub trait VendorEntityMapper: Send + Sync {
         Vec::new()
     }
 
+    /// Battery power sensor of each battery module (W, positive = charge), in module order
+    /// (Optional). Empty when the vendor has none. Unlike the unit's own battery power, they stay
+    /// live under direct VPP mode 8.
+    fn get_battery_module_power_entities(&self, _inverter_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Get the entity ID for grid power sensor (Required)
     /// Example: "sensor.{inverter_id}_grid_power"
     fn get_grid_power_entity(&self, _inverter_id: &str) -> String;

@@ -522,6 +522,12 @@ impl VendorEntityMapper for SolaxUltraEntityMapper {
             .collect()
     }
 
+    fn get_battery_module_power_entities(&self, inverter_id: &str) -> Vec<String> {
+        (1..=ULTRA_BATTERY_MODULES)
+            .map(|n| format!("sensor.{inverter_id}_battery_{n}_power_charge"))
+            .collect()
+    }
+
     fn get_grid_power_entity(&self, inverter_id: &str) -> String {
         // Solax Ultra: grid_import exists (same as standard Solax)
         format!("sensor.{}_grid_import", inverter_id)

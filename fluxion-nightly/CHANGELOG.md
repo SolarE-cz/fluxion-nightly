@@ -10,6 +10,24 @@ track what changes have been documented. Last edit: commit `b091720` (2026-12-17
 
 ## [Unreleased]
 
+## [0.2.90] - 2026-12-25
+
+### Fixed
+
+- Parallel pairs: a night's planned grid charges were all refused ("forced mode not permitted";
+  Jakub's Ultra pair, 0.2.89, 2026-12-25: the pair stayed at 10-12 % until the sun rose). With the
+  SOC totals unavailable the SOC comes from the battery modules, and module values that do not change
+  while the battery moves 2 kWh are an estimate, which blocks forced modes. The movement was counted
+  from the pair's total, so the slave, empty and at rest at 10 %, was taken for frozen while the
+  master alone discharged 2 kWh. It is now each unit's own movement, from its module powers
+  (`battery_N_power_charge`, live under mode 8 too).
+- Parallel pairs charging from their own PV: SolaX's `pm_battery_power_charge` is then the master's
+  battery alone, not the pair's (8.5 kW shown, 16.4 kW real). The units' module powers are added when
+  the total equals the master's modules and the PV covers the units' charge. Without PV the total is
+  used as read, so the main breaker guard's night charge is unchanged.
+- `pv_power_total` stuck at 0 in full sun (both of Jakub's units since 2026-12-22, 18.9 kW on the
+  strings): the PV power is then the sum of the strings, with one WARN per start.
+
 ## [0.2.89] - 2026-12-24
 
 ### Fixed
